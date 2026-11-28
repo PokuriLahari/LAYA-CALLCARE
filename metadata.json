@@ -1,0 +1,6 @@
+{
+  "name": "Laya — CareCall Healthcare Voice Assistant",
+  "description": "CareCall by Laya: a patient-friendly multilingual voice and appointment assistant for elderly patients supporting Telugu, Hindi, English, and Indian languages.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
