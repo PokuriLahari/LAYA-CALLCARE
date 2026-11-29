@@ -4,7 +4,7 @@ import {
   extractSpeakableChunks,
   sanitizeSpeechText,
   splitTtsSegment,
-} from "./speechStream";
+} from "./speechStream.ts";
 
 test("extractSpeakableChunks does not split on Dr. abbreviations or times", () => {
   const { chunks, remainder } = extractSpeakableChunks(

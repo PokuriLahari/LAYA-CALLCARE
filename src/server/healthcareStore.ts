@@ -7,7 +7,7 @@ import type {
   HospitalRecord,
   PatientRecord,
   SlotRecord,
-} from "../types/laya";
+} from "../types/laya.ts";
 
 const SEED_HOSPITALS: HospitalRecord[] = [
   {

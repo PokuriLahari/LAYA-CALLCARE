@@ -2,14 +2,13 @@ import "dotenv/config";
 import express from "express";
 import fs from "node:fs";
 import path from "node:path";
-import { createServer as createViteServer } from "vite";
-import { HealthcareStore } from "./src/server/healthcareStore";
+import { HealthcareStore } from "./src/server/healthcareStore.ts";
 import {
   runCareCallTurn,
   runCareCallTurnStream,
   synthesizeCareCallSpeech,
   transcribePatientAudio,
-} from "./src/server/carecallAgent";
+} from "./src/server/carecallAgent.ts";
 
 const PORT = Number(process.env.PORT) || 3000;
 const DB_PATH = path.resolve(process.cwd(), "data", "laya-db.json");
@@ -254,6 +253,7 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",

@@ -5,9 +5,9 @@ import {
   type Content,
   type FunctionDeclaration,
 } from "@google/genai";
-import type { ToolEvent } from "../types/laya";
-import { sanitizeSpeechText, splitTtsSegment } from "../utils/speechStream";
-import { detectMedicalEmergency, HealthcareStore } from "./healthcareStore";
+import type { ToolEvent } from "../types/laya.ts";
+import { sanitizeSpeechText, splitTtsSegment } from "../utils/speechStream.ts";
+import { detectMedicalEmergency, HealthcareStore } from "./healthcareStore.ts";
 
 const MODEL_CONVERSATION_FAST = "gemini-3.1-flash-lite";
 const MODEL_CONVERSATION_FALLBACK = "gemini-4-hydrogen";

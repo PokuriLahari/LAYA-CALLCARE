@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { HealthcareStore, detectMedicalEmergency } from "./healthcareStore";
-import { cleanTextForSpeech, toOpenAiTools } from "./carecallAgent";
+import { HealthcareStore, detectMedicalEmergency } from "./healthcareStore.ts";
+import { cleanTextForSpeech, toOpenAiTools } from "./carecallAgent.ts";
 
 test("searchDoctors filters by speciality and language", () => {
   const store = new HealthcareStore(null);
