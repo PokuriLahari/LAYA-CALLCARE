@@ -101,6 +101,18 @@ export function CareCallVoicePanel({
   messagesRef.current = messages;
   const chatThreadEndRef = useRef<HTMLDivElement | null>(null);
 
+  // Home TTS playback & voice state/refs
+  const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const availableVoicesRef = useRef<SpeechSynthesisVoice[]>([]);
+  availableVoicesRef.current = availableVoices;
+  const playbackCtxRef = useRef<AudioContext | null>(null);
+  const playbackSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const currentAudioRef = useRef<HTMLAudioElement | null>(null);
+  const speechIdRef = useRef<number>(0);
+  const speechTimerRef = useRef<number | null>(null);
+  const activeSpeechResolveRef = useRef<(() => void) | null>(null);
+  const ttsCooldownUntilRef = useRef<number>(0);
+
   const {
     isListening,
     isTranscribing,
@@ -225,9 +237,46 @@ export function CareCallVoicePanel({
 
   useEffect(() => {
     void syncState();
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.getVoices();
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      return;
     }
+    const synth = window.speechSynthesis;
+    const refreshVoices = () => {
+      try {
+        const list = synth.getVoices();
+        availableVoicesRef.current = list;
+        setAvailableVoices(list);
+      } catch {
+        // ignore voice enumeration errors
+      }
+    };
+    refreshVoices();
+    synth.addEventListener?.("voiceschanged", refreshVoices);
+    return () => {
+      synth.removeEventListener?.("voiceschanged", refreshVoices);
+      if (speechTimerRef.current !== null) {
+        window.clearTimeout(speechTimerRef.current);
+        speechTimerRef.current = null;
+      }
+      if (playbackSourceRef.current) {
+        try {
+          playbackSourceRef.current.stop();
+          playbackSourceRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        playbackSourceRef.current = null;
+      }
+      if (currentAudioRef.current) {
+        currentAudioRef.current.pause();
+        currentAudioRef.current = null;
+      }
+      try {
+        synth.cancel();
+      } catch {
+        // ignore
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -236,7 +285,47 @@ export function CareCallVoicePanel({
     }
   }, [messages.length]);
 
+  const unlockAudioPlayback = () => {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      if (AudioCtx) {
+        if (!playbackCtxRef.current || playbackCtxRef.current.state === "closed") {
+          playbackCtxRef.current = new AudioCtx();
+        }
+        if (playbackCtxRef.current.state === "suspended") {
+          playbackCtxRef.current.resume().catch(() => {});
+        }
+      }
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        const list = window.speechSynthesis.getVoices();
+        if (list.length > 0) {
+          availableVoicesRef.current = list;
+          setAvailableVoices(list);
+        }
+      }
+    } catch {
+      // ignore unlock errors
+    }
+  };
+
+  const matchSpeechVoice = (
+    voices: SpeechSynthesisVoice[],
+    lang: SupportedLanguage,
+  ): SpeechSynthesisVoice | undefined => {
+    const langLower = lang.bcp47.toLowerCase();
+    const codeLower = lang.code.toLowerCase();
+    return (
+      voices.find((v) => v.lang.toLowerCase() === langLower) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith(`${codeLower}-`)) ||
+      voices.find((v) => v.lang.toLowerCase() === codeLower)
+    );
+  };
+
   const handleLanguageChange = (lang: SupportedLanguage) => {
+    unlockAudioPlayback();
     setSelectedLang(lang);
     selectedLangRef.current = lang;
     setEmergencyAlert(null);
@@ -249,50 +338,431 @@ export function CareCallVoicePanel({
     }).catch(() => {});
   };
 
-  const speakText = (text: string, lang: SupportedLanguage) => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  const stopSpeaking = () => {
+    speechIdRef.current += 1;
+    if (speechTimerRef.current !== null) {
+      window.clearTimeout(speechTimerRef.current);
+      speechTimerRef.current = null;
+    }
+    if (playbackSourceRef.current) {
+      try {
+        playbackSourceRef.current.stop();
+        playbackSourceRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      playbackSourceRef.current = null;
+    }
+    if (currentAudioRef.current) {
+      currentAudioRef.current.pause();
+      currentAudioRef.current = null;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      const synth = window.speechSynthesis;
+      if (synth.speaking || synth.pending) {
+        synth.cancel();
+      }
+    }
+    if (activeSpeechResolveRef.current) {
+      const resolve = activeSpeechResolveRef.current;
+      activeSpeechResolveRef.current = null;
+      resolve();
+    }
+    setIsSpeaking(false);
+  };
+
+  const fetchTtsAudio = async (
+    cleanText: string,
+    lang: SupportedLanguage,
+  ): Promise<{ audioBase64: string; mimeType: string } | null> => {
+    if (Date.now() < ttsCooldownUntilRef.current) {
+      console.error(
+        `[CareCall][home-tts] Server TTS skipped during 429 cooldown (language=${lang.code})`,
+      );
+      return null;
+    }
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      console.error(
+        `[CareCall][home-tts] Server TTS skipped while offline (language=${lang.code})`,
+      );
+      return null;
+    }
     try {
-      stopListening();
-      window.speechSynthesis.cancel();
-      const sanitized = sanitizeSpeechText(text);
-      if (!sanitized.trim()) return;
-
-      const utterance = new SpeechSynthesisUtterance(sanitized);
-      utterance.lang = lang.bcp47;
-      utterance.rate = 0.95;
-      utterance.pitch = 1.0;
-
-      const voices = window.speechSynthesis.getVoices();
-      const match =
-        voices.find((v) => v.lang.toLowerCase() === lang.bcp47.toLowerCase()) ||
-        voices.find((v) =>
-          v.lang.toLowerCase().startsWith(lang.code.toLowerCase()),
+      const res = await fetch("/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: cleanText,
+          languageName: lang.name,
+          languageCode: lang.code,
+        }),
+        signal: AbortSignal.timeout(7000),
+      });
+      if (res.status === 429) {
+        ttsCooldownUntilRef.current = Date.now() + 60_000;
+        console.error(
+          `[CareCall][home-tts] Server TTS rate-limited (429); entering 60s cooldown (language=${lang.code})`,
         );
-      if (match) utterance.voice = match;
-
-      utterance.onstart = () => {
-        stopListening();
-        setIsSpeaking(true);
+        return null;
+      }
+      if (!res.ok) {
+        console.error(
+          `[CareCall][home-tts] Server TTS request failed (status=${res.status} language=${lang.code})`,
+        );
+        return null;
+      }
+      const data = (await res.json()) as {
+        audioBase64?: string | null;
+        mimeType?: string;
+        fallback?: string;
       };
-      utterance.onend = () => setIsSpeaking(false);
-      utterance.onerror = () => setIsSpeaking(false);
-
-      window.speechSynthesis.speak(utterance);
-    } catch {
-      setIsSpeaking(false);
+      if (!data.audioBase64) {
+        console.error(
+          `[CareCall][home-tts] Server TTS returned no audio; falling back to browser synthesis (language=${lang.code} fallback=${data.fallback || "none"})`,
+        );
+        return null;
+      }
+      return {
+        audioBase64: data.audioBase64,
+        mimeType: data.mimeType || "audio/mpeg",
+      };
+    } catch (err) {
+      console.error(
+        `[CareCall][home-tts] Server TTS fetch error; falling back to browser synthesis (language=${lang.code} error=${err instanceof Error ? err.message : String(err)})`,
+      );
+      return null;
     }
   };
 
-  const stopSpeaking = () => {
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
+  const waitForMatchedVoice = async (
+    synth: SpeechSynthesis,
+    lang: SupportedLanguage,
+    speechToken: number,
+  ): Promise<{ voices: SpeechSynthesisVoice[]; matched?: SpeechSynthesisVoice }> => {
+    let voices = synth.getVoices();
+    if (voices.length === 0) {
+      voices = availableVoicesRef.current;
+    } else {
+      availableVoicesRef.current = voices;
+      setAvailableVoices(voices);
     }
-    setIsSpeaking(false);
+    let matched = matchSpeechVoice(voices, lang);
+    if (matched || speechIdRef.current !== speechToken) {
+      return { voices, matched };
+    }
+
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        synth.removeEventListener?.("voiceschanged", onVoicesChanged);
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const onVoicesChanged = () => {
+        const updated = synth.getVoices();
+        if (updated.length > 0) {
+          voices = updated;
+          availableVoicesRef.current = updated;
+          setAvailableVoices(updated);
+          matched = matchSpeechVoice(updated, lang);
+          if (matched) finish();
+        }
+      };
+      synth.addEventListener?.("voiceschanged", onVoicesChanged);
+      const timer = window.setTimeout(finish, 450);
+    });
+
+    const latest = synth.getVoices();
+    if (latest.length > 0) {
+      voices = latest;
+      availableVoicesRef.current = latest;
+      setAvailableVoices(latest);
+      matched = matchSpeechVoice(latest, lang);
+    }
+    return { voices, matched };
+  };
+
+  const speakWithBrowserSynthesis = async (
+    cleanText: string,
+    lang: SupportedLanguage,
+    speechToken: number,
+  ): Promise<void> => {
+    if (
+      typeof window === "undefined" ||
+      !("speechSynthesis" in window) ||
+      speechIdRef.current !== speechToken
+    ) {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        console.error(
+          `[CareCall][home-tts] Browser speechSynthesis unavailable (language=${lang.code})`,
+        );
+      }
+      return;
+    }
+
+    const synth = window.speechSynthesis;
+    const { voices, matched } = await waitForMatchedVoice(synth, lang, speechToken);
+    if (speechIdRef.current !== speechToken) return;
+
+    if (!matched) {
+      console.error(
+        `[CareCall][home-tts] No browser voice found for language=${lang.code} bcp47=${lang.bcp47} voicesCount=${voices.length}`,
+      );
+    }
+
+    console.log(
+      `[CareCall][home-tts] source=browser-synthesis language=${lang.code} textLength=${cleanText.length} voicesCount=${voices.length} matchedVoice=${matched?.name || "none"}`,
+    );
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let safetyTimer: number | null = null;
+
+      const finishSpeech = () => {
+        if (settled) return;
+        settled = true;
+        if (safetyTimer !== null) {
+          window.clearTimeout(safetyTimer);
+          safetyTimer = null;
+        }
+        if (activeSpeechResolveRef.current === finishSpeech) {
+          activeSpeechResolveRef.current = null;
+        }
+        if (speechIdRef.current === speechToken) {
+          setIsSpeaking(false);
+        }
+        resolve();
+      };
+
+      activeSpeechResolveRef.current = finishSpeech;
+
+      const startUtterance = (isRetry = false) => {
+        speechTimerRef.current = null;
+        if (speechIdRef.current !== speechToken || settled) {
+          finishSpeech();
+          return;
+        }
+
+        try {
+          const utterance = new SpeechSynthesisUtterance(cleanText);
+          utterance.lang = matched?.lang || lang.bcp47;
+          if (matched) utterance.voice = matched;
+          utterance.rate = 0.95;
+          utterance.pitch = 1.0;
+
+          utterance.onstart = () => {
+            if (speechIdRef.current === speechToken) {
+              stopListening();
+              setIsSpeaking(true);
+            }
+          };
+          utterance.onend = finishSpeech;
+          utterance.onerror = (ev: SpeechSynthesisErrorEvent) => {
+            console.error(
+              `[CareCall][home-tts] Browser synthesis utterance error (language=${lang.code} error=${ev?.error || "unknown"} retrying=${!isRetry})`,
+            );
+            if (
+              !isRetry &&
+              speechIdRef.current === speechToken &&
+              ev?.error !== "canceled" &&
+              ev?.error !== "interrupted"
+            ) {
+              speechTimerRef.current = window.setTimeout(() => {
+                startUtterance(true);
+              }, 100);
+              return;
+            }
+            finishSpeech();
+          };
+
+          if (synth.paused) {
+            synth.resume();
+          }
+          synth.speak(utterance);
+
+          if (safetyTimer !== null) window.clearTimeout(safetyTimer);
+          const estimatedMs = Math.min(18000, Math.max(2500, cleanText.length * 85));
+          safetyTimer = window.setTimeout(finishSpeech, estimatedMs);
+        } catch (err) {
+          console.error(
+            `[CareCall][home-tts] Browser synthesis threw exception (language=${lang.code} error=${err instanceof Error ? err.message : String(err)})`,
+          );
+          finishSpeech();
+        }
+      };
+
+      if (synth.speaking || synth.pending) {
+        synth.cancel();
+        speechTimerRef.current = window.setTimeout(() => startUtterance(false), 75);
+      } else {
+        speechTimerRef.current = window.setTimeout(() => startUtterance(false), 50);
+      }
+    });
+  };
+
+  const playEncodedAudioPromise = async (
+    audioBase64: string,
+    mimeType: string,
+    cleanText: string,
+    lang: SupportedLanguage,
+    speechToken: number,
+  ): Promise<void> => {
+    if (speechIdRef.current !== speechToken) return;
+
+    const voices = availableVoicesRef.current;
+    const matched = matchSpeechVoice(voices, lang);
+    console.log(
+      `[CareCall][home-tts] source=server-audio language=${lang.code} textLength=${cleanText.length} voicesCount=${voices.length} matchedVoice=${matched?.name || "none"} mimeType=${mimeType}`,
+    );
+
+    const AudioCtx =
+      typeof window !== "undefined"
+        ? window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext })
+            .webkitAudioContext
+        : undefined;
+    if (AudioCtx && (!playbackCtxRef.current || playbackCtxRef.current.state === "closed")) {
+      try {
+        playbackCtxRef.current = new AudioCtx();
+      } catch {
+        // ignore AudioContext construction errors
+      }
+    }
+
+    const ctx = playbackCtxRef.current;
+    if (ctx && ctx.state !== "closed") {
+      try {
+        if (ctx.state === "suspended") {
+          await ctx.resume();
+        }
+        const binary = atob(audioBase64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+        if (speechIdRef.current !== speechToken) return;
+
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (activeSpeechResolveRef.current === finish) {
+              activeSpeechResolveRef.current = null;
+            }
+            if (speechIdRef.current === speechToken) {
+              setIsSpeaking(false);
+            }
+            resolve();
+          };
+          activeSpeechResolveRef.current = finish;
+
+          const source = ctx.createBufferSource();
+          source.buffer = audioBuffer;
+          source.connect(ctx.destination);
+          source.onended = () => {
+            if (playbackSourceRef.current === source) {
+              playbackSourceRef.current = null;
+            }
+            finish();
+          };
+          playbackSourceRef.current = source;
+          source.start(0);
+        });
+        return;
+      } catch (err) {
+        console.error(
+          `[CareCall][home-tts] AudioContext playback failed; trying HTMLAudio fallback (language=${lang.code} error=${err instanceof Error ? err.message : String(err)})`,
+        );
+      }
+    }
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (speechIdRef.current !== speechToken) {
+          resolve();
+          return;
+        }
+        const audio = new Audio(`data:${mimeType};base64,${audioBase64}`);
+        currentAudioRef.current = audio;
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (currentAudioRef.current === audio) {
+            currentAudioRef.current = null;
+          }
+          if (activeSpeechResolveRef.current === finish) {
+            activeSpeechResolveRef.current = null;
+          }
+          if (speechIdRef.current === speechToken) {
+            setIsSpeaking(false);
+          }
+          resolve();
+        };
+        activeSpeechResolveRef.current = finish;
+        audio.onended = finish;
+        audio.onerror = () => {
+          finish();
+          reject(new Error("HTMLAudio playback error"));
+        };
+        audio.play().catch((playErr) => {
+          finish();
+          reject(playErr);
+        });
+      });
+      return;
+    } catch (err) {
+      console.error(
+        `[CareCall][home-tts] HTMLAudio playback failed; falling back to browser synthesis (language=${lang.code} error=${err instanceof Error ? err.message : String(err)})`,
+      );
+      if (speechIdRef.current === speechToken) {
+        await speakWithBrowserSynthesis(cleanText, lang, speechToken);
+      }
+    }
+  };
+
+  const speakText = async (
+    text: string,
+    lang: SupportedLanguage = selectedLangRef.current,
+    forceSpeak = false,
+  ) => {
+    stopListening();
+    const sanitized = sanitizeSpeechText(text).trim();
+    if (!sanitized || (!forceSpeak && !voiceOnRef.current)) return;
+
+    unlockAudioPlayback();
+    stopSpeaking();
+    const speechToken = speechIdRef.current;
+    setIsSpeaking(true);
+
+    const serverAudio = await fetchTtsAudio(sanitized, lang);
+    if (speechIdRef.current !== speechToken) return;
+    if (!forceSpeak && !voiceOnRef.current) {
+      setIsSpeaking(false);
+      return;
+    }
+
+    if (serverAudio) {
+      await playEncodedAudioPromise(
+        serverAudio.audioBase64,
+        serverAudio.mimeType,
+        sanitized,
+        lang,
+        speechToken,
+      );
+    } else {
+      await speakWithBrowserSynthesis(sanitized, lang, speechToken);
+    }
   };
 
   const handleSendMessage = async (rawMessage: string) => {
     const text = rawMessage.trim();
     if (!text || isSendingRef.current) return;
+    unlockAudioPlayback();
     isSendingRef.current = true;
     setIsSending(true);
     setInputText("");
@@ -360,7 +830,7 @@ export function CareCallVoicePanel({
           selectedLangRef.current.code,
         );
         if (voiceOnRef.current) {
-          speakText(assistantText, selectedLangRef.current);
+          void speakText(assistantText, selectedLangRef.current);
         }
       }
 
@@ -380,6 +850,7 @@ export function CareCallVoicePanel({
   };
 
   const toggleMicrophone = () => {
+    unlockAudioPlayback();
     stopSpeaking();
     setPlainErrorText(null);
     setPlainError(null);
@@ -545,6 +1016,7 @@ export function CareCallVoicePanel({
               type="button"
               aria-label="Mute CareCall voice"
               onClick={() => {
+                unlockAudioPlayback();
                 if (voiceOn) stopSpeaking();
                 setVoiceOn((v) => !v);
               }}
@@ -714,7 +1186,11 @@ export function CareCallVoicePanel({
                     <button
                       type="button"
                       onClick={() =>
-                        speakText(selectedLang.greeting, selectedLangRef.current)
+                        void speakText(
+                          selectedLang.greeting,
+                          selectedLangRef.current,
+                          true,
+                        )
                       }
                       className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-bold text-stone-700 hover:bg-stone-50"
                     >
@@ -753,7 +1229,11 @@ export function CareCallVoicePanel({
                           <button
                             type="button"
                             onClick={() =>
-                              speakText(turn.text, selectedLangRef.current)
+                              void speakText(
+                                turn.text,
+                                selectedLangRef.current,
+                                true,
+                              )
                             }
                             className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-bold text-stone-700 hover:bg-stone-50"
                           >
