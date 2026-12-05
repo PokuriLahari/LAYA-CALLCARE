@@ -1,26 +1,36 @@
-import {
-  GoogleGenAI,
-  ThinkingLevel,
-  Type,
-  type Content,
-  type FunctionDeclaration,
-} from "@google/genai";
-import type { ToolEvent } from "../types/laya.ts";
+import type { LiveWebHospitalFallback, ToolEvent } from "../types/laya.ts";
+import { isUpcomingAppointment } from "../utils/bookingPersistence.ts";
 import { sanitizeSpeechText, splitTtsSegment } from "../utils/speechStream.ts";
 import { detectMedicalEmergency, HealthcareStore } from "./healthcareStore.ts";
+import {
+  createThinkTagStreamFilter,
+  detectLocation,
+  detectSpeciality,
+  extractConversationMemory,
+  findMentionedDoctor,
+  findMentionedHospital,
+  runLocalFreeTierCareCallTurn,
+  stripThinkTags,
+} from "./localFreeTierAgent.ts";
 
-const MODEL_CONVERSATION_FAST = "gemini-3.1-flash-lite";
-const MODEL_CONVERSATION_FALLBACK = "gemini-4-hydrogen";
-const MODEL_TRANSCRIBE = "gemini-3.5-transcribe";
-const MODEL_TTS = "gemini-3.8-flash-lite-tts";
-const MODEL_GROQ_PRIMARY = "llama-3.3-70b-versatile";
-const MODEL_GROQ_FALLBACK = "llama-3.1-8b-instant";
-const MODEL_GROQ_TRANSCRIBE = "whisper-large-v3-turbo";
+export const OLOSTEP_LIVE_WEB_LABEL =
+  "Live web result — please confirm by phone before booking" as const;
+
+const GROQ_CHAT_MODEL_CANDIDATES = [
+  "llama-3.3-70b-versatile",
+  "openai/gpt-oss-120b",
+  "meta-llama/llama-4-scout-17b-16e-instruct",
+  "openai/gpt-oss-20b",
+  "llama-3.1-8b-instant",
+  "qwen/qwen3-32b",
+];
+const GROQ_WHISPER_MODELS = ["whisper-large-v3-turbo", "whisper-large-v3"];
+
+let cachedWorkingGroqModel: string | null = null;
 
 // In-memory bounded TTS cache so greetings, emergency alerts, and repeated phrases play instantly
 const ttsAudioCache = new Map<string, { audioBase64: string; mimeType: string }>();
 const TTS_CACHE_MAX = 80;
-let geminiTtsCooldownUntil = 0;
 
 const LANGUAGE_NAME_TO_CODE: Record<string, string> = {
   telugu: "te",
@@ -37,7 +47,7 @@ const LANGUAGE_NAME_TO_CODE: Record<string, string> = {
   urdu: "ur",
 };
 
-const FALLBACK_TTS_SUPPORTED = new Set([
+const FREE_TTS_SUPPORTED = new Set([
   "te",
   "hi",
   "en",
@@ -55,52 +65,40 @@ export function cleanTextForSpeech(text: string): string {
   return sanitizeSpeechText(text);
 }
 
-let cachedAi: GoogleGenAI | null = null;
-
-function getGeminiClient(): GoogleGenAI {
-  if (cachedAi) return cachedAi;
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error(
-      "GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.",
-    );
-  }
-  cachedAi = new GoogleGenAI({
-    apiKey,
-    apiVersion: "v1beta",
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
-      },
-    },
-  });
-  return cachedAi;
-}
-
 const EMERGENCY_MESSAGES: Record<string, string> = {
   te: "ఇది వైద్య అత్యవసర పరిస్థితిగా కనిపిస్తోంది. దయచేసి వెంటనే 108 లేదా 112 కు కాల్ చేయండి లేదా సమీపంలోని ఆసుపత్రి అత్యవసర విభాగానికి వెళ్లండి. నేను సాధారణ అపాయింట్‌మెంట్‌ల కోసం మాత్రమే సహాయం చేయగలను.",
   hi: "यह एक चिकित्सीय आपात स्थिति लग रही है। कृपया तुरंत 108 या 112 पर कॉल करें या नजदीकी अस्पताल के इमरजेंसी विभाग में जाएं। मैं केवल सामान्य अपॉइंटमेंट बुकिंग में मदद कर सकता हूँ।",
   ta: "இது மருத்துவ அவசர நிலையாகத் தெரிகிறது. தயவுசெய்து உடனே 108 அல்லது 112 ஐ அழைக்கவும் அல்லது அருகிலுள்ள மருத்துவமனையின் அவசரப் பிரிவுக்குச் செல்லவும்.",
-  kn: "ಇದು ವೈದ್ಯಕೀಯ ತುರ್ತು ಪರಿಸ್ಥಿತಿಯಂತೆ ಕಾಣುತ್ತಿದೆ. ದಯವಿಟ್ಟು ತಕ್ಷಣ 108 ಅಥವಾ 112 ಕ್ಕೆ ಕರೆ ಮಾಡಿ ಅಥವಾ ಹತ್ತಿರದ ಆಸ್ಪತ್ರೆಯ ತುರ್ತು ವಿಭಾಗಕ್ಕೆ ಭೇಟಿ ನೀಡಿ.",
+  kn: "ಇದು ವೈದ್ಯಕೀಯ ತುರ್ತು ಪರಿಸ್ಥಿತಿಯಂತೆ ಕಾಣುತ್ತಿದೆ. ದయವಿಟ್ಟು ತಕ್ಷಣ 108 ಅಥವಾ 112 ಕ್ಕೆ ಕರೆ ಮಾಡಿ ಅಥವಾ ಹತ್ತಿರದ ಆಸ್ಪತ್ರೆಯ ತುರ್ತು ವಿಭಾಗಕ್ಕೆ ಭೇಟಿ ನೀಡಿ.",
   ml: "ഇത് ഒരു അടിയന്തര വൈദ്യസഹായ സാഹചര്യമായി തോന്നുന്നു. ദയവായി ഉടൻ 108 അല്ലെങ്കിൽ 112 എന്ന നമ്പറിൽ വിളിക്കുക, അല്ലെങ്കിൽ അടുത്തുള്ള ആശുപത്രിയിലെ എമർജൻസി വിഭാഗത്തിൽ പോകുക.",
   en: "This sounds like a medical emergency. Please call 108 or 112 immediately, or go to the nearest hospital emergency department right away. Laya CareCall only assists with routine appointments and cannot provide emergency care or medical diagnosis.",
 };
 
-const TOOL_DECLARATIONS: FunctionDeclaration[] = [
+interface ToolDeclaration {
+  name: string;
+  description: string;
+  parameters: {
+    type: "object";
+    properties: Record<string, { type: string; description: string }>;
+    required: string[];
+  };
+}
+
+const TOOL_DECLARATIONS: ToolDeclaration[] = [
   {
     name: "search_doctors",
     description:
       "Search verified doctors by medical speciality and optional language, returning doctors with their next available slots.",
     parameters: {
-      type: Type.OBJECT,
+      type: "object",
       properties: {
         speciality: {
-          type: Type.STRING,
+          type: "string",
           description:
             "Medical speciality such as Cardiology, General Medicine, Orthopedics, Ophthalmology, Neurology, or Pulmonology.",
         },
         language: {
-          type: Type.STRING,
+          type: "string",
           description:
             "Optional preferred language spoken by the doctor, e.g. Telugu, Hindi, English, Tamil, Kannada.",
         },
@@ -111,27 +109,27 @@ const TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "find_hospitals",
     description:
-      "Find verified hospitals in a city or area for a speciality, returning hospital names, areas, doctors, and available slots. Set include_phone=true ONLY if the patient explicitly asked for a phone number.",
+      "Find verified hospitals across India or in a specified city/area for an optional speciality, returning hospital names, cities, areas, doctors, and available slots. Omit or leave location empty when the patient asks for hospitals without naming a city so all cities in the directory are returned. Set include_phone=true ONLY if the patient explicitly asked for a phone number.",
     parameters: {
-      type: Type.OBJECT,
+      type: "object",
       properties: {
         location: {
-          type: Type.STRING,
+          type: "string",
           description:
-            "City or neighbourhood, e.g. Hyderabad, Banjara Hills, Bengaluru, Chennai, Vijayawada, Delhi.",
+            "Optional city or neighbourhood, e.g. Hyderabad, Bengaluru, Chennai, Vijayawada, Delhi. Leave empty when no city is specified.",
         },
         speciality: {
-          type: Type.STRING,
+          type: "string",
           description:
             "Optional speciality such as Cardiology, Eye, Orthopedics, Neurology.",
         },
         include_phone: {
-          type: Type.BOOLEAN,
+          type: "boolean",
           description:
             "Only set true if the patient explicitly asked for a hospital's phone number.",
         },
       },
-      required: ["location"],
+      required: [],
     },
   },
   {
@@ -139,14 +137,14 @@ const TOOL_DECLARATIONS: FunctionDeclaration[] = [
     description:
       "Retrieve currently unbooked appointment slots for a given doctor ID and optional date (YYYY-MM-DD).",
     parameters: {
-      type: Type.OBJECT,
+      type: "object",
       properties: {
         doctor_id: {
-          type: Type.STRING,
+          type: "string",
           description: "Doctor ID such as DR-101, DR-102, DR-103.",
         },
         date: {
-          type: Type.STRING,
+          type: "string",
           description: "Optional date filter in YYYY-MM-DD format.",
         },
       },
@@ -158,18 +156,18 @@ const TOOL_DECLARATIONS: FunctionDeclaration[] = [
     description:
       "Register a patient profile in the backend database before booking an appointment.",
     parameters: {
-      type: Type.OBJECT,
+      type: "object",
       properties: {
         name: {
-          type: Type.STRING,
+          type: "string",
           description: "Full name of the patient.",
         },
         phone: {
-          type: Type.STRING,
+          type: "string",
           description: "Patient phone number.",
         },
         preferred_language: {
-          type: Type.STRING,
+          type: "string",
           description: "Patient's preferred language, e.g. Telugu, Hindi, English.",
         },
       },
@@ -181,18 +179,18 @@ const TOOL_DECLARATIONS: FunctionDeclaration[] = [
     description:
       "Book a confirmed appointment ONLY after the patient explicitly confirms the doctor, date, time, and their details.",
     parameters: {
-      type: Type.OBJECT,
+      type: "object",
       properties: {
         patient_id: {
-          type: Type.STRING,
+          type: "string",
           description: "Patient ID returned by register_patient (e.g. PAT-001).",
         },
         doctor_id: {
-          type: Type.STRING,
+          type: "string",
           description: "Doctor ID (e.g. DR-101).",
         },
         slot_id: {
-          type: Type.STRING,
+          type: "string",
           description:
             "Exact available slot ID returned by get_available_slots (e.g. SLOT-101-1).",
         },
@@ -205,10 +203,10 @@ const TOOL_DECLARATIONS: FunctionDeclaration[] = [
     description:
       "Cancel an existing appointment ONLY after the patient explicitly confirms cancellation.",
     parameters: {
-      type: Type.OBJECT,
+      type: "object",
       properties: {
         appointment_id: {
-          type: Type.STRING,
+          type: "string",
           description: "Appointment ID such as APT-1001.",
         },
       },
@@ -220,14 +218,14 @@ const TOOL_DECLARATIONS: FunctionDeclaration[] = [
     description:
       "Reschedule an existing appointment to a new available slot ONLY after the patient explicitly confirms.",
     parameters: {
-      type: Type.OBJECT,
+      type: "object",
       properties: {
         appointment_id: {
-          type: Type.STRING,
+          type: "string",
           description: "Appointment ID such as APT-1001.",
         },
         new_slot_id: {
-          type: Type.STRING,
+          type: "string",
           description: "New available slot ID from get_available_slots.",
         },
       },
@@ -236,7 +234,7 @@ const TOOL_DECLARATIONS: FunctionDeclaration[] = [
   },
 ];
 
-interface OpenAiToolSchema {
+export interface OpenAiToolSchema {
   type: "function";
   function: {
     name: string;
@@ -245,42 +243,65 @@ interface OpenAiToolSchema {
   };
 }
 
-function convertSchemaNode(node: unknown): unknown {
-  if (!node || typeof node !== "object") return node;
-  if (Array.isArray(node)) return node.map(convertSchemaNode);
-  const record = node as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(record)) {
-    if (k === "type" && typeof v === "string") {
-      out[k] = v.toLowerCase();
-    } else {
-      out[k] = convertSchemaNode(v);
-    }
-  }
-  return out;
-}
-
 export function toOpenAiTools(
-  declarations: FunctionDeclaration[] = TOOL_DECLARATIONS,
+  declarations: ToolDeclaration[] = TOOL_DECLARATIONS,
 ): OpenAiToolSchema[] {
   return declarations.map((decl) => ({
     type: "function",
     function: {
-      name: decl.name || "",
-      description: decl.description || "",
-      parameters: (convertSchemaNode(decl.parameters) as Record<string, unknown>) || {
-        type: "object",
-        properties: {},
-      },
+      name: decl.name,
+      description: decl.description,
+      parameters: decl.parameters,
     },
   }));
 }
 
-async function queryOlostepIfConfigured(
+function extractOlostepAnswerText(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      for (const field of ["summary", "answer", "content", "text", "description"]) {
+        const val = parsed[field];
+        if (typeof val === "string" && val.trim()) {
+          return val.trim();
+        }
+      }
+      const parts = Object.entries(parsed)
+        .filter(([, v]) => typeof v === "string" && v.trim() && v !== "NOT_FOUND")
+        .map(([k, v]) => `${k}: ${String(v).trim()}`);
+      if (parts.length > 0) {
+        return parts.join(" · ");
+      }
+    } catch {
+      // keep raw string
+    }
+  }
+  return trimmed;
+}
+
+function extractFirstSourceUrl(rawSources: unknown): string | null {
+  if (!Array.isArray(rawSources) || rawSources.length === 0) return null;
+  for (const item of rawSources) {
+    const candidate =
+      typeof item === "string"
+        ? item.trim()
+        : item && typeof item === "object" && "url" in item
+          ? String((item as { url?: unknown }).url ?? "").trim()
+          : "";
+    if (/^https?:\/\/\S+$/i.test(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export async function queryOlostepFallback(
   location: string,
   speciality: string,
-): Promise<string | null> {
-  const key = process.env.OLOSTEP_API_KEY;
+): Promise<LiveWebHospitalFallback | null> {
+  const key = process.env.OLOSTEP_API_KEY?.trim();
   if (!key) return null;
   try {
     const response = await fetch("https://api.olostep.com/v1/answers", {
@@ -292,13 +313,38 @@ async function queryOlostepIfConfigured(
       body: JSON.stringify({
         task: `Find official hospital pages for ${speciality || "healthcare"} hospitals in ${location}, extracting hospital name, area, and speciality.`,
       }),
-      signal: AbortSignal.timeout(1500),
+      signal: AbortSignal.timeout(3000),
     });
     if (!response.ok) return null;
     const data = (await response.json()) as {
-      result?: { json_content?: string; content?: string };
+      content?: string;
+      answer?: string;
+      sources?: unknown;
+      result?: {
+        json_content?: string;
+        content?: string;
+        answer?: string;
+        sources?: unknown;
+      };
     };
-    return data.result?.content || data.result?.json_content || null;
+    const rawText =
+      data.result?.content ||
+      data.result?.answer ||
+      data.result?.json_content ||
+      data.content ||
+      data.answer ||
+      "";
+    const text = extractOlostepAnswerText(rawText);
+    if (!text) return null;
+    const sourceUrl = extractFirstSourceUrl(
+      data.result?.sources ?? data.sources,
+    );
+    return {
+      label: OLOSTEP_LIVE_WEB_LABEL,
+      text,
+      sourceUrl,
+      verified: false,
+    };
   } catch {
     return null;
   }
@@ -309,7 +355,7 @@ interface ExecutedToolPayload {
   modelResult: unknown;
 }
 
-async function executeTool(
+export async function executeTool(
   store: HealthcareStore,
   name: string,
   args: Record<string, unknown>,
@@ -335,14 +381,14 @@ async function executeTool(
       };
     }
     case "find_hospitals": {
-      const location = String(args.location ?? "");
-      const speciality = args.speciality ? String(args.speciality) : "";
+      const location = String(args.location ?? "").trim();
+      const speciality = args.speciality ? String(args.speciality).trim() : "";
       const includePhone = Boolean(args.include_phone);
       const hospitals = store.findHospitals(location, speciality);
       const allDoctors = store.getState().doctors;
-      const olostepSummary =
-        hospitals.length === 0
-          ? await queryOlostepIfConfigured(location, speciality)
+      const liveWebResult =
+        hospitals.length === 0 && location
+          ? await queryOlostepFallback(location, speciality)
           : null;
 
       const modelHospitals = hospitals.map((h) => {
@@ -359,14 +405,28 @@ async function executeTool(
         };
       });
 
+      const hospitalsByCity: Record<string, typeof modelHospitals> = {};
+      for (const h of modelHospitals) {
+        if (!hospitalsByCity[h.city]) hospitalsByCity[h.city] = [];
+        hospitalsByCity[h.city].push(h);
+      }
+
+      const availableDirectoryCities =
+        hospitals.length === 0 && !liveWebResult
+          ? Array.from(new Set(store.getState().hospitals.map((h) => h.city)))
+          : undefined;
+
       return {
         uiResult: {
           hospitals,
-          webSource: olostepSummary ? "olostep_live" : "verified_hospital_directory",
+          webSource: liveWebResult ? "olostep_live" : "verified_hospital_directory",
+          ...(liveWebResult ? { liveWebResult } : {}),
         },
         modelResult: {
           hospitals: modelHospitals,
-          olostepSummary,
+          ...(!location ? { hospitalsByCity, directoryCities: Object.keys(hospitalsByCity) } : {}),
+          liveWebResult,
+          ...(availableDirectoryCities ? { availableDirectoryCities } : {}),
         },
       };
     }
@@ -435,25 +495,6 @@ export interface RunCareCallTurnOutput {
   };
 }
 
-async function generateWithRetry<T>(fn: () => Promise<T>): Promise<T> {
-  let lastError: unknown;
-  const delays = [500, 1200];
-  for (let attempt = 0; attempt <= delays.length; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTransient = msg.includes("503") || msg.includes("UNAVAILABLE");
-      if (!isTransient || attempt === delays.length) {
-        throw err;
-      }
-      await new Promise((r) => setTimeout(r, delays[attempt]));
-    }
-  }
-  throw lastError;
-}
-
 interface GroqChatMessage {
   role: "system" | "user" | "assistant" | "tool";
   content?: string | null;
@@ -468,15 +509,6 @@ interface GroqChatMessage {
   }>;
 }
 
-interface GroqChatCompletionResponse {
-  choices?: Array<{
-    message?: GroqChatMessage;
-  }>;
-  error?: {
-    message?: string;
-  };
-}
-
 export interface StreamTurnCallbacks {
   onDelta?: (textDelta: string) => void;
   onTools?: (toolEvents: ToolEvent[]) => void;
@@ -488,7 +520,42 @@ interface GroqStreamToolAccumulator {
   arguments: string;
 }
 
-async function streamGroqStep(
+function isNonChatGroqModel(modelId: string): boolean {
+  const lower = modelId.toLowerCase();
+  return (
+    lower.includes("whisper") ||
+    lower.includes("tts") ||
+    lower.includes("playai") ||
+    lower.includes("guard") ||
+    lower.includes("safeguard") ||
+    lower.includes("orpheus")
+  );
+}
+
+async function discoverGroqChatModels(
+  groqKey: string,
+  excludeModels: Set<string>,
+): Promise<string[]> {
+  try {
+    const res = await fetch("https://api.groq.com/openai/v1/models", {
+      headers: { Authorization: `Bearer ${groqKey}` },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return [];
+    const payload = (await res.json()) as {
+      data?: Array<{ id?: string; active?: boolean }>;
+    };
+    const ids = (payload.data || [])
+      .filter((m) => m.id && m.active !== false && !isNonChatGroqModel(m.id))
+      .map((m) => m.id as string)
+      .filter((id) => !excludeModels.has(id));
+    return ids.slice(0, 4);
+  } catch {
+    return [];
+  }
+}
+
+export async function streamGroqStep(
   groqKey: string,
   messages: GroqChatMessage[],
   tools: OpenAiToolSchema[],
@@ -501,10 +568,25 @@ async function streamGroqStep(
     function: { name: string; arguments: string };
   }>;
 }> {
-  const models = [MODEL_GROQ_PRIMARY, MODEL_GROQ_FALLBACK];
+  const envModel = process.env.GROQ_MODEL?.trim();
+  const initialCandidates = Array.from(
+    new Set(
+      [envModel, cachedWorkingGroqModel, ...GROQ_CHAT_MODEL_CANDIDATES].filter(
+        (m): m is string => Boolean(m),
+      ),
+    ),
+  );
+
+  const tried = new Set<string>();
+  const queue = [...initialCandidates];
+  let discoveredFallback = false;
   let lastErr: Error | null = null;
 
-  for (const model of models) {
+  while (queue.length > 0) {
+    const model = queue.shift()!;
+    if (tried.has(model)) continue;
+    tried.add(model);
+
     const t0 = Date.now();
     const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
@@ -518,7 +600,7 @@ async function streamGroqStep(
         tools,
         tool_choice: "auto",
         temperature: 0.3,
-        max_tokens: 320,
+        max_tokens: 900,
         stream: true,
       }),
       signal: AbortSignal.timeout(15000),
@@ -527,14 +609,33 @@ async function streamGroqStep(
     if (!res.ok || !res.body) {
       const errBody = await res.text().catch(() => "");
       lastErr = new Error(`Groq HTTP ${res.status}: ${errBody.slice(0, 300)}`);
-      if (res.status !== 429 && res.status !== 503) {
-        throw lastErr;
+      const isModelUnavailable =
+        res.status === 404 ||
+        res.status === 403 ||
+        errBody.includes("model_not_found");
+      const isTransient = res.status === 429 || res.status === 503;
+      const isToolSchemaQuirk =
+        res.status === 400 && errBody.includes("tool_use_failed");
+
+      if (isModelUnavailable && cachedWorkingGroqModel === model) {
+        cachedWorkingGroqModel = null;
       }
-      continue;
+
+      if (isModelUnavailable || isTransient || isToolSchemaQuirk) {
+        if (queue.length === 0 && isModelUnavailable && !discoveredFallback) {
+          discoveredFallback = true;
+          const discovered = await discoverGroqChatModels(groqKey, tried);
+          queue.push(...discovered);
+        }
+        continue;
+      }
+
+      throw lastErr;
     }
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
+    const filterThink = createThinkTagStreamFilter();
     let buffer = "";
     let fullContent = "";
     const toolMap = new Map<number, GroqStreamToolAccumulator>();
@@ -591,12 +692,16 @@ async function streamGroqStep(
         if (delta.content) {
           fullContent += delta.content;
           if (toolMap.size === 0) {
-            onDelta?.(delta.content);
+            const cleanDelta = filterThink(delta.content);
+            if (cleanDelta) {
+              onDelta?.(cleanDelta);
+            }
           }
         }
       }
     }
 
+    cachedWorkingGroqModel = model;
     console.log(`[CareCall] groq-stream model=${model} ms=${Date.now() - t0}`);
     const toolCalls = Array.from(toolMap.entries())
       .sort(([a], [b]) => a - b)
@@ -609,7 +714,7 @@ async function streamGroqStep(
         },
       }));
 
-    return { content: fullContent, toolCalls };
+    return { content: stripThinkTags(fullContent), toolCalls };
   }
 
   throw lastErr || new Error("Groq streaming request failed.");
@@ -622,89 +727,202 @@ async function runGroqCareCallTurn(
   groqKey: string,
   callbacks?: StreamTurnCallbacks,
 ): Promise<RunCareCallTurnOutput> {
-  const tools = toOpenAiTools();
+  const toolEvents: ToolEvent[] = [];
+  const modelToolResults: Array<{ tool: string; result: unknown }> = [];
+
+  const msg = input.message.trim();
+  const lower = msg.toLowerCase();
+  const combinedHistory = input.history.map((h) => h.text).join("\n");
+  const historyLower = combinedHistory.toLowerCase();
+
+  const memory = extractConversationMemory(store, msg, input.history);
+  const wantsPhone = /phone|number|contact|call|నెంబర్|ఫోన్|ఫోను|नंबर|फोन/.test(lower);
+  const location = detectLocation(msg) || memory.location;
+  const speciality = detectSpeciality(msg) || memory.speciality;
+  const mentionedDoc = findMentionedDoctor(store, msg) || memory.doctor;
+  const mentionedHosp = findMentionedHospital(store, msg) || memory.hospital;
+
+  const activeAppointments = store
+    .getState()
+    .appointments.filter((a) => isUpcomingAppointment(a));
+  const aptMatchesInHistory = [...combinedHistory.matchAll(/\bAPT-\d+\b/gi)];
+  const aptMatch =
+    msg.match(/\bAPT-\d+\b/i) ||
+    (aptMatchesInHistory.length > 0
+      ? aptMatchesInHistory[aptMatchesInHistory.length - 1]
+      : null);
+  const wantsCancel = /cancel|రద్దు|कैंसल|रद्द/.test(lower);
+  const hasConfirmWord =
+    /\b(yes|confirm|proceed|sure|ok|book it|do it)\b|అవును|నిర్ధారించ|కన్ఫర్మ్|हाँ|जी|कन्फर्म/.test(
+      lower,
+    );
+
+  // 1. Cancellation pre-resolution
+  if (wantsCancel && activeAppointments.length > 0 && hasConfirmWord) {
+    const targetApt =
+      (aptMatch &&
+        activeAppointments.find(
+          (a) => a.id.toUpperCase() === aptMatch[0].toUpperCase(),
+        )) ||
+      activeAppointments[0];
+    const cancelled = store.cancelAppointment(targetApt.id);
+    const payload = { appointment: cancelled };
+    toolEvents.push({
+      name: "cancel_appointment",
+      args: { appointment_id: targetApt.id },
+      result: payload,
+    });
+    modelToolResults.push({ tool: "cancel_appointment", result: payload });
+  }
+
+  // 2. Slot booking / rescheduling pre-resolution
+  const slotMatchesInHistory = [...combinedHistory.matchAll(/\bSLOT-[\w-]+\b/gi)];
+  const slotMatch =
+    msg.match(/\bSLOT-[\w-]+\b/i) ||
+    (hasConfirmWord && slotMatchesInHistory.length > 0
+      ? slotMatchesInHistory[slotMatchesInHistory.length - 1]
+      : null);
+  if (slotMatch && hasConfirmWord) {
+    const slotId = slotMatch[0].toUpperCase();
+    const slot = store
+      .getState()
+      .slots.find((s) => s.id.toUpperCase() === slotId);
+    const doc =
+      (slot && store.getState().doctors.find((d) => d.id === slot.doctorId)) ||
+      mentionedDoc;
+    if (slot && doc && slot.available) {
+      const wantsReschedule =
+        /reschedule|మార్చ|बदल/.test(lower) ||
+        /reschedule|మార్చ|बदल/.test(historyLower);
+      if (wantsReschedule && aptMatch) {
+        const updated = store.rescheduleAppointment(aptMatch[0], slot.id);
+        const payload = { appointment: updated };
+        toolEvents.push({
+          name: "reschedule_appointment",
+          args: { appointment_id: aptMatch[0], new_slot_id: slot.id },
+          result: payload,
+        });
+        modelToolResults.push({ tool: "reschedule_appointment", result: payload });
+      } else {
+        const statePatients = store.getState().patients;
+        const patient =
+          (memory.patientName
+            ? statePatients.find(
+                (p) => p.name.toLowerCase() === memory.patientName.toLowerCase(),
+              )
+            : undefined) ||
+          statePatients.find((p) => lower.includes(p.name.toLowerCase())) ||
+          store.ensureBookingPatient(
+            memory.patientName || "Walk-in Patient",
+            "",
+            input.languageName || "English",
+          );
+        const booked = store.bookAppointment(patient.id, doc.id, slot.id);
+        const payload = { appointment: booked };
+        toolEvents.push({
+          name: "book_appointment",
+          args: { patient_id: patient.id, doctor_id: doc.id, slot_id: slot.id },
+          result: payload,
+        });
+        modelToolResults.push({ tool: "book_appointment", result: payload });
+      }
+    }
+  }
+
+  // 3. Hospital lookup pre-resolution
+  if (
+    location ||
+    speciality ||
+    mentionedHosp ||
+    /hospital|hospitals|clinic|ఆసుపత్రి|ఆసుపత్రులు|హాస్పిటల్|హాస్పిటళ్లు|अस्पताल|மருத்துவமனை|ಆಸ್ಪತ್ರೆ|ആശുപത്രി/.test(
+      lower,
+    ) ||
+    wantsPhone
+  ) {
+    const loc = location || (mentionedHosp ? mentionedHosp.city : "");
+    const spec = speciality || (mentionedHosp?.specialities[0] ?? "");
+    const executed = await executeTool(store, "find_hospitals", {
+      location: loc,
+      speciality: spec,
+      include_phone: wantsPhone,
+    });
+    toolEvents.push({
+      name: "find_hospitals",
+      args: { location: loc, speciality: spec, include_phone: wantsPhone },
+      result: executed.uiResult,
+    });
+    modelToolResults.push({ tool: "find_hospitals", result: executed.modelResult });
+  }
+
+  // 4. Doctor or slots lookup pre-resolution
+  if (mentionedDoc || mentionedHosp) {
+    const doc =
+      mentionedDoc ||
+      store.getState().doctors.find((d) => d.hospitalId === mentionedHosp?.id) ||
+      store.getState().doctors[0];
+    const executed = await executeTool(store, "get_available_slots", {
+      doctor_id: doc.id,
+    });
+    toolEvents.push({
+      name: "get_available_slots",
+      args: { doctor_id: doc.id },
+      result: executed.uiResult,
+    });
+    modelToolResults.push({ tool: "get_available_slots", result: executed.modelResult });
+  } else if (speciality && /doctor|డాక్టర్|डॉक्टर|மருத்துவர்|వైద్య/.test(lower)) {
+    const executed = await executeTool(store, "search_doctors", { speciality });
+    toolEvents.push({
+      name: "search_doctors",
+      args: { speciality },
+      result: executed.uiResult,
+    });
+    modelToolResults.push({ tool: "search_doctors", result: executed.modelResult });
+  }
+
+  if (toolEvents.length > 0) {
+    callbacks?.onTools?.([...toolEvents]);
+  }
+
+  let enrichedInstruction = systemInstruction;
+  const knownDetails: string[] = [];
+  if (mentionedHosp) knownDetails.push(`Chosen hospital: ${mentionedHosp.name} (${mentionedHosp.area}, ${mentionedHosp.city})`);
+  if (mentionedDoc) knownDetails.push(`Chosen doctor: ${mentionedDoc.name} (${mentionedDoc.speciality})`);
+  if (location) knownDetails.push(`Location: ${location}`);
+  if (speciality) knownDetails.push(`Speciality: ${speciality}`);
+  if (memory.patientName) knownDetails.push(`Patient name: ${memory.patientName}`);
+  if (knownDetails.length > 0) {
+    enrichedInstruction += `\n\nKnown Details Already Given in Conversation (DO NOT re-ask for any of these, especially never re-ask which hospital if one is already chosen):\n- ${knownDetails.join("\n- ")}`;
+  }
+  if (modelToolResults.length > 0) {
+    enrichedInstruction += `\n\nVerified Directory Tool Results to use for answering the patient:\n${JSON.stringify(modelToolResults, null, 2)}`;
+  }
+
   const messages: GroqChatMessage[] = [
-    { role: "system", content: systemInstruction },
-    ...input.history.slice(-8).map((turn) => ({
+    { role: "system", content: enrichedInstruction },
+    ...input.history.slice(-12).map((turn) => ({
       role: turn.role as "user" | "assistant",
       content: turn.text,
     })),
     { role: "user", content: input.message },
   ];
 
-  const toolEvents: ToolEvent[] = [];
+  // Call Groq ONCE with empty tools so it immediately streams the conversational response
+  const stepRes = await streamGroqStep(
+    groqKey,
+    messages,
+    [],
+    callbacks?.onDelta,
+  );
 
-  for (let step = 0; step < 5; step++) {
-    const stepRes = await streamGroqStep(
-      groqKey,
-      messages,
-      tools,
-      callbacks?.onDelta,
-    );
-
-    if (stepRes.toolCalls.length === 0) {
-      const replyText = stepRes.content.trim();
-      const finalReply =
-        replyText ||
-        "I am here to help you book or manage your hospital appointment. Which hospital or doctor would you like to visit?";
-      if (!replyText) {
-        callbacks?.onDelta?.(finalReply);
-      }
-      return {
-        reply: finalReply,
-        toolEvents,
-        emergencyAlert: { triggered: false },
-      };
-    }
-
-    messages.push({
-      role: "assistant",
-      content: stepRes.content || null,
-      tool_calls: stepRes.toolCalls,
-    });
-
-    for (const call of stepRes.toolCalls) {
-      const callName = call.function?.name || "";
-      let callArgs: Record<string, unknown> = {};
-      try {
-        callArgs = call.function?.arguments
-          ? (JSON.parse(call.function.arguments) as Record<string, unknown>)
-          : {};
-      } catch {
-        callArgs = {};
-      }
-
-      let executed: ExecutedToolPayload;
-      try {
-        executed = await executeTool(store, callName, callArgs);
-      } catch (err) {
-        const errPayload = {
-          error: err instanceof Error ? err.message : "Tool execution failed",
-        };
-        executed = { uiResult: errPayload, modelResult: errPayload };
-      }
-
-      toolEvents.push({
-        name: callName,
-        args: callArgs,
-        result: executed.uiResult,
-      });
-
-      messages.push({
-        role: "tool",
-        tool_call_id: call.id,
-        content: JSON.stringify(executed.modelResult),
-      });
-    }
-
-    callbacks?.onTools?.([...toolEvents]);
+  const replyText = stepRes.content.trim();
+  const finalReply =
+    replyText ||
+    "I am here to help you book or manage your hospital appointment. Which hospital or doctor would you like to visit?";
+  if (!replyText) {
+    callbacks?.onDelta?.(finalReply);
   }
-
-  const fallback =
-    "I checked the hospital records for you. Which hospital or time would you like me to book?";
-  callbacks?.onDelta?.(fallback);
   return {
-    reply: fallback,
+    reply: finalReply,
     toolEvents,
     emergencyAlert: { triggered: false },
   };
@@ -737,223 +955,49 @@ export async function runCareCallTurnStream(
 Strict Rules:
 1. Language & Length: Reply warmly in ${input.languageName} using simple everyday words in 2 to 3 short sentences maximum so it sounds clear and fast when spoken aloud. No markdown bullets or bold formatting.
 2. Never Read Phone Numbers or IDs: NEVER include hospital phone numbers, street PIN codes, websites, or internal IDs (DR-101, HOSP-01, SLOT-101-1, PAT-001) in your reply unless the patient explicitly asks for a phone number.
-3. Guided Follow-up (Ask ONE question per turn):
-   - When showing hospitals: briefly name 2 or 3 matching hospitals and their area (not their phone numbers), then ask which hospital the patient would like to book at (e.g., "Which hospital would you like to book at — Care Heart Hospital in Banjara Hills or Apollo Jubilee Heart Centre?").
-   - When the patient chooses a hospital or doctor: offer 2 or 3 open dates/times from the tool data and ask which time works best.
+3. Guided Follow-up (Ask ONE question per turn & NEVER re-ask known details):
+   - Always check the conversation history first: if a hospital, doctor, location, speciality, time slot, or patient name was already chosen or mentioned, remember it and build directly on it—NEVER re-ask which hospital they want if one is already known.
+   - When showing hospitals: if no specific city was named by the patient, summarize verified hospitals across ALL cities in the directory grouped by city (using hospitalsByCity/directoryCities — never default to Hyderabad alone); if a specific city was named, name matching hospitals and their area (without phone numbers unless asked). Then ask which city or hospital the patient would like to book at.
+   - When the patient has chosen a hospital or doctor: offer 2 or 3 open dates/times from the tool data and ask which time works best.
    - Before calling book_appointment, cancel_appointment, or reschedule_appointment: briefly confirm doctor, hospital, date, time, and patient name, and ask "Should I confirm this appointment?" first.
-4. Real Data Only: Never invent doctors, hospitals, slots, or bookings. Always use the backend tools.
+4. Real Data Only: Never invent doctors, hospitals, slots, or bookings. Always use the backend tools. If find_hospitals returns a liveWebResult (when the verified directory has zero matches), present it clearly as "Live web result — please confirm by phone before booking" with the returned summary and source URL, never as a verified directory entry, and never replace a verified directory phone number with an unverified result.
 5. Safety: For emergencies (chest pain, breathing trouble, fainting, stroke), tell them to call 108 or 112 right away.
-6. Context (Today is 2026-11-28): Registered patients: ${JSON.stringify(stateSnapshot.patients.map((p) => ({ id: p.id, name: p.name, phone: p.phone, preferredLanguage: p.preferredLanguage })))}. Active appointments: ${JSON.stringify(stateSnapshot.appointments.filter((a) => a.status !== "cancelled").map((a) => ({ id: a.id, patientName: a.patientName, doctorName: a.doctorName, date: a.date, time: a.time })))}.`;
+6. Context (Today is 2026-12-04): Registered patients: ${JSON.stringify(stateSnapshot.patients.map((p) => ({ id: p.id, name: p.name, phone: p.phone, preferredLanguage: p.preferredLanguage })))}. Active upcoming appointments: ${JSON.stringify(stateSnapshot.appointments.filter((a) => isUpcomingAppointment(a)).map((a) => ({ id: a.id, patientName: a.patientName, doctorName: a.doctorName, date: a.date, time: a.time })))}.`;
 
   const groqKey = process.env.GROQ_API_KEY?.trim();
   if (groqKey) {
+    let streamedDelta = false;
     try {
       return await runGroqCareCallTurn(
         store,
         input,
         systemInstruction,
         groqKey,
-        callbacks,
+        {
+          onTools: callbacks?.onTools,
+          onDelta: (delta) => {
+            streamedDelta = true;
+            callbacks?.onDelta?.(delta);
+          },
+        },
       );
     } catch (groqErr) {
       const msg = groqErr instanceof Error ? groqErr.message : String(groqErr);
-      console.warn(`[CareCall] Groq stream failed, trying Gemini fallback: ${msg}`);
-      if (!process.env.GEMINI_API_KEY) {
-        throw groqErr;
-      }
-    }
-  }
-
-  const ai = getGeminiClient();
-  const contents: Content[] = input.history.slice(-8).map((turn) => ({
-    role: turn.role === "assistant" ? "model" : "user",
-    parts: [{ text: turn.text }],
-  }));
-  contents.push({
-    role: "user",
-    parts: [{ text: input.message }],
-  });
-
-  const toolEvents: ToolEvent[] = [];
-
-  const streamGeminiStep = async (step: number) => {
-    const runModelStream = async (
-      model: string,
-      thinkingLevel: ThinkingLevel,
-      timeoutMs: number,
-    ) => {
-      const t0 = Date.now();
-      const stream = await ai.models.generateContentStream({
-        model,
-        contents,
-        config: {
-          systemInstruction,
-          tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
-          thinkingConfig: { thinkingLevel },
-          abortSignal: AbortSignal.timeout(timeoutMs),
-        },
-      });
-
-      let fullText = "";
-      const collectedCalls: Array<{
-        id?: string;
-        name?: string;
-        args?: Record<string, unknown>;
-      }> = [];
-      let lastCandidateContent: Content | undefined;
-
-      for await (const chunk of stream) {
-        if (chunk.functionCalls && chunk.functionCalls.length > 0) {
-          for (const fc of chunk.functionCalls) {
-            collectedCalls.push({
-              id: fc.id,
-              name: fc.name,
-              args: (fc.args || {}) as Record<string, unknown>,
-            });
-          }
-        }
-        const candContent = chunk.candidates?.[0]?.content;
-        if (candContent) {
-          lastCandidateContent = candContent;
-        }
-        const delta = chunk.text || "";
-        if (delta && collectedCalls.length === 0) {
-          fullText += delta;
-          callbacks?.onDelta?.(delta);
-        }
-      }
-
-      console.log(
-        `[CareCall] gemini-stream step=${step} model=${model} ms=${Date.now() - t0}`,
+      console.info(
+        `[CareCall] Groq free-tier fallback to local assistant: ${msg}`,
       );
-      return { fullText, collectedCalls, lastCandidateContent };
-    };
-
-    try {
-      return await runModelStream(
-        MODEL_CONVERSATION_FAST,
-        ThinkingLevel.MINIMAL,
-        15000,
-      );
-    } catch (fastErr) {
-      const fastMsg = fastErr instanceof Error ? fastErr.message : String(fastErr);
-      console.warn(
-        `[CareCall] step=${step} fast stream failed: ${fastMsg}`,
-      );
-      const isFailover =
-        fastMsg.includes("404") ||
-        fastMsg.includes("NOT_FOUND") ||
-        fastMsg.includes("429") ||
-        fastMsg.includes("RESOURCE_EXHAUSTED") ||
-        fastMsg.includes("503") ||
-        fastMsg.includes("UNAVAILABLE") ||
-        fastMsg.includes("Timeout") ||
-        fastMsg.includes("aborted") ||
-        fastMsg.includes("400") ||
-        fastMsg.includes("INVALID_ARGUMENT");
-      if (isFailover) {
-        try {
-          return await runModelStream(
-            MODEL_CONVERSATION_FALLBACK,
-            ThinkingLevel.LOW,
-            35000,
-          );
-        } catch (fallbackErr) {
-          const fbMsg =
-            fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
-          if (fbMsg.includes("429") || fbMsg.includes("RESOURCE_EXHAUSTED")) {
-            throw new Error(
-              "Gemini API free-tier daily quota (429 RESOURCE_EXHAUSTED) has been reached. Upgrading to a paid tier or selecting a billing-enabled API key in Settings > Secrets increases your quota.",
-            );
-          }
-          if (fastMsg.includes("503") || fbMsg.includes("503")) {
-            throw new Error(
-              "Gemini AI service is temporarily experiencing high demand (503 UNAVAILABLE). Please try again in a moment.",
-            );
-          }
-          throw new Error(`CareCall AI error: ${fbMsg}`);
-        }
-      }
-      throw fastErr;
-    }
-  };
-
-  for (let step = 0; step < 5; step++) {
-    const stepRes = await streamGeminiStep(step);
-
-    if (stepRes.collectedCalls.length === 0) {
-      const replyText = stepRes.fullText.trim();
-      const finalReply =
-        replyText ||
-        "I am here to help you book or manage your hospital appointment. Which hospital or doctor would you like to visit?";
-      if (!replyText) {
-        callbacks?.onDelta?.(finalReply);
-      }
-      return {
-        reply: finalReply,
-        toolEvents,
-        emergencyAlert: { triggered: false },
-      };
-    }
-
-    if (stepRes.lastCandidateContent) {
-      contents.push(stepRes.lastCandidateContent);
-    } else {
-      contents.push({
-        role: "model",
-        parts: stepRes.collectedCalls.map((fc) => ({
-          functionCall: {
-            id: fc.id,
-            name: fc.name || "",
-            args: fc.args || {},
-          },
-        })),
-      });
-    }
-
-    const functionResponseParts = [];
-    for (const call of stepRes.collectedCalls) {
-      const callName = call.name || "";
-      const callArgs = call.args || {};
-      let executed: ExecutedToolPayload;
-      try {
-        executed = await executeTool(store, callName, callArgs);
-      } catch (err) {
-        const errPayload = {
-          error: err instanceof Error ? err.message : "Tool execution failed",
+      if (streamedDelta) {
+        return {
+          reply:
+            "I checked the hospital records for you. Which hospital or doctor slot would you like?",
+          toolEvents: [],
+          emergencyAlert: { triggered: false },
         };
-        executed = { uiResult: errPayload, modelResult: errPayload };
       }
-      toolEvents.push({
-        name: callName,
-        args: callArgs,
-        result: executed.uiResult,
-      });
-      functionResponseParts.push({
-        functionResponse: {
-          id: call.id,
-          name: callName,
-          response: { result: executed.modelResult },
-        },
-      });
     }
-
-    callbacks?.onTools?.([...toolEvents]);
-
-    contents.push({
-      role: "user",
-      parts: functionResponseParts,
-    });
   }
 
-  const fallback =
-    "I checked the hospital records for you. Which hospital or time would you like me to book?";
-  callbacks?.onDelta?.(fallback);
-  return {
-    reply: fallback,
-    toolEvents,
-    emergencyAlert: { triggered: false },
-  };
+  return runLocalFreeTierCareCallTurn(store, input, callbacks);
 }
 
 export async function runCareCallTurn(
@@ -967,21 +1011,26 @@ export async function transcribePatientAudio(
   base64Audio: string,
   mimeType: string,
   languageName: string,
-): Promise<string> {
+): Promise<{ text: string; fallback?: string }> {
   const groqKey = process.env.GROQ_API_KEY?.trim();
-  if (groqKey) {
+  if (!groqKey) {
+    return { text: "", fallback: "browser_speech_recognition" };
+  }
+
+  const audioBuffer = Buffer.from(base64Audio, "base64");
+  const ext = mimeType.includes("mp4")
+    ? "mp4"
+    : mimeType.includes("ogg")
+      ? "ogg"
+      : mimeType.includes("wav")
+        ? "wav"
+        : "webm";
+
+  for (const whisperModel of GROQ_WHISPER_MODELS) {
     try {
-      const audioBuffer = Buffer.from(base64Audio, "base64");
-      const ext = mimeType.includes("mp4")
-        ? "mp4"
-        : mimeType.includes("ogg")
-          ? "ogg"
-          : mimeType.includes("wav")
-            ? "wav"
-            : "webm";
       const form = new FormData();
       form.append("file", new Blob([audioBuffer], { type: mimeType }), `patient.${ext}`);
-      form.append("model", MODEL_GROQ_TRANSCRIBE);
+      form.append("model", whisperModel);
       form.append(
         "prompt",
         `Patient speaking in ${languageName} or English about a hospital appointment.`,
@@ -998,78 +1047,73 @@ export async function transcribePatientAudio(
 
       if (res.ok) {
         const data = (await res.json()) as { text?: string };
-        const text = (data.text || "").trim();
-        if (text) return text;
+        return { text: (data.text || "").trim() };
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[CareCall] Groq Whisper failed, falling back to Gemini: ${msg}`);
+
+      const errBody = await res.text().catch(() => "");
+      if (
+        res.status === 404 ||
+        res.status === 403 ||
+        res.status === 429 ||
+        res.status === 503 ||
+        errBody.includes("model_not_found")
+      ) {
+        continue;
+      }
+      break;
+    } catch {
+      break;
     }
   }
 
-  const ai = getGeminiClient();
-  const response = await generateWithRetry(() =>
-    ai.models.generateContent({
-      model: MODEL_TRANSCRIBE,
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType,
-              data: base64Audio,
-            },
-          },
-          {
-            text: `Transcribe this patient voice message accurately. The patient may be speaking ${languageName} or another Indian language or English. Return only the clean transcription text in the spoken language script.`,
-          },
-        ],
-      },
-    }),
-  );
-  return (response.text || "").trim();
+  return { text: "", fallback: "browser_speech_recognition" };
 }
 
 async function synthesizeMultilingualFallbackTts(
   cleanText: string,
   langCode: string,
 ): Promise<{ audioBase64: string; mimeType: string } | null> {
-  if (!FALLBACK_TTS_SUPPORTED.has(langCode)) return null;
+  if (!FREE_TTS_SUPPORTED.has(langCode)) return null;
   const segments = splitTtsSegment(cleanText, 180);
   if (segments.length === 0) return null;
 
-  const buffers: Buffer[] = [];
-  for (const segment of segments) {
-    const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(langCode)}&q=${encodeURIComponent(segment)}`;
-    const res = await fetch(url, {
-      headers: {
-        "User-Agent": "Mozilla/5.0",
-      },
-      signal: AbortSignal.timeout(6000),
-    });
-    if (!res.ok) {
-      return null;
+  try {
+    const buffers: Buffer[] = [];
+    for (const segment of segments) {
+      const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(langCode)}&q=${encodeURIComponent(segment)}`;
+      const res = await fetch(url, {
+        headers: {
+          "User-Agent": "Mozilla/5.0",
+        },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!res.ok) {
+        return null;
+      }
+      const arr = await res.arrayBuffer();
+      if (arr.byteLength === 0) {
+        return null;
+      }
+      buffers.push(Buffer.from(arr));
     }
-    const arr = await res.arrayBuffer();
-    if (arr.byteLength === 0) {
-      return null;
-    }
-    buffers.push(Buffer.from(arr));
-  }
 
-  return {
-    audioBase64: Buffer.concat(buffers).toString("base64"),
-    mimeType: "audio/mpeg",
-  };
+    return {
+      audioBase64: Buffer.concat(buffers).toString("base64"),
+      mimeType: "audio/mpeg",
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function synthesizeCareCallSpeech(
   text: string,
   languageName: string,
   languageCode?: string,
-): Promise<{ audioBase64: string; mimeType: string }> {
+): Promise<{ audioBase64: string; mimeType: string } | null> {
   const cleanText = cleanTextForSpeech(text);
   if (!cleanText) {
-    throw new Error("No speakable text provided.");
+    return null;
   }
 
   const resolvedCode =
@@ -1083,92 +1127,15 @@ export async function synthesizeCareCallSpeech(
     return cached;
   }
 
-  const saveCache = (result: { audioBase64: string; mimeType: string }) => {
+  const freeTts = await synthesizeMultilingualFallbackTts(cleanText, resolvedCode);
+  if (freeTts) {
     if (ttsAudioCache.size >= TTS_CACHE_MAX) {
       const firstKey = ttsAudioCache.keys().next().value;
       if (firstKey) ttsAudioCache.delete(firstKey);
     }
-    ttsAudioCache.set(cacheKey, result);
-    return result;
-  };
-
-  if (Date.now() >= geminiTtsCooldownUntil && process.env.GEMINI_API_KEY) {
-    const ai = getGeminiClient();
-    const requestForModel = (model: string) =>
-      ai.models.generateContent({
-        model,
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                text: cleanText,
-                speechMetadata: {
-                  style: `Warm, patient, calm, respectful healthcare assistant speaking clearly for an elderly patient in ${languageName}`,
-                },
-              },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: "Kore" },
-            },
-          },
-        },
-      });
-
-    let geminiErr: unknown = null;
-    try {
-      const response = await requestForModel(MODEL_TTS);
-      const base64Audio =
-        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (base64Audio) {
-        return saveCache({ audioBase64: base64Audio, mimeType: "audio/wav" });
-      }
-    } catch (err) {
-      geminiErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) {
-        try {
-          const response = await requestForModel("gemini-3.8-flash-tts");
-          const base64Audio =
-            response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-          if (base64Audio) {
-            return saveCache({ audioBase64: base64Audio, mimeType: "audio/wav" });
-          }
-        } catch (err2) {
-          geminiErr = err2;
-          const msg2 = err2 instanceof Error ? err2.message : String(err2);
-          if (msg2.includes("429") || msg2.includes("RESOURCE_EXHAUSTED")) {
-            geminiTtsCooldownUntil = Date.now() + 120_000;
-          }
-        }
-      }
-    }
-
-    const fallbackResult = await synthesizeMultilingualFallbackTts(
-      cleanText,
-      resolvedCode,
-    );
-    if (fallbackResult) {
-      return saveCache(fallbackResult);
-    }
-
-    throw geminiErr instanceof Error
-      ? geminiErr
-      : new Error("Speech synthesis failed.");
+    ttsAudioCache.set(cacheKey, freeTts);
+    return freeTts;
   }
 
-  const fallbackResult = await synthesizeMultilingualFallbackTts(
-    cleanText,
-    resolvedCode,
-  );
-  if (fallbackResult) {
-    return saveCache(fallbackResult);
-  }
-
-  throw new Error("Speech synthesis temporarily unavailable for this language.");
+  return null;
 }

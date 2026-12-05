@@ -26,6 +26,9 @@ export interface HospitalRecord {
   city: string;
   area: string;
   address: string;
+  lat?: number;
+  lon?: number;
+  distanceKm?: number;
   specialities: string[];
   phone: string;
   appointmentInfo: string;
@@ -79,6 +82,13 @@ export interface AppointmentRecord {
   createdAt: string;
 }
 
+export interface LiveWebHospitalFallback {
+  label: "Live web result — please confirm by phone before booking";
+  text: string;
+  sourceUrl: string | null;
+  verified: false;
+}
+
 export interface ToolEvent {
   name: string;
   args: Record<string, unknown>;
@@ -97,10 +107,32 @@ export interface ChatTurn {
   timestamp: string;
 }
 
+export type BookingFlowStep = "hospital" | "slot" | "confirm" | "done";
+
+export interface SavedBookingSession {
+  step: BookingFlowStep;
+  selectedHospitalId: string | null;
+  selectedDoctorId: string | null;
+  selectedDate: string;
+  selectedSlotId: string | null;
+  patientName: string;
+  languageCode: string;
+  messages: ChatTurn[];
+  updatedAt: string;
+}
+
+export interface SavedConversationState {
+  homeMessages: ChatTurn[];
+  homeLanguageCode: string;
+  bookingSession: SavedBookingSession;
+}
+
 export interface CareCallDatabaseState {
   hospitals: HospitalRecord[];
   doctors: DoctorRecord[];
   slots: SlotRecord[];
   patients: PatientRecord[];
   appointments: AppointmentRecord[];
+  conversations?: SavedConversationState;
 }
+

@@ -258,7 +258,7 @@ export const VoicePoweredOrb: FC<VoicePoweredOrbProps> = ({
       }
 
       if (audioContextRef.current && audioContextRef.current.state !== "closed") {
-        audioContextRef.current.close();
+        void audioContextRef.current.close().catch(() => {});
         audioContextRef.current = null;
       }
 

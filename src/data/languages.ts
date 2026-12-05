@@ -113,6 +113,6 @@ export const QUICK_PROMPTS_BY_LANGUAGE: Record<string, string[]> = {
   en: [
     "Find cardiology hospitals in Hyderabad",
     "Check Dr. Kavitha Rao's available slots",
-    "Book an appointment for Lakshmi Devi",
+    "Show eye specialists in Hyderabad",
   ],
 };

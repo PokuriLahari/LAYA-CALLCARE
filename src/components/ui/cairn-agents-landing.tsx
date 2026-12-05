@@ -22,7 +22,16 @@ export type CnlScenario = {
 
 export type CnlLogoStyle = "script" | "badge" | "heavy" | "round" | "mono" | "serif"
 
-export type CnlLogo = { name: string; style?: CnlLogoStyle; color?: string; src?: string }
+export type CnlLogo = {
+  id?: string
+  name: string
+  city?: string
+  area?: string
+  specialities?: string[]
+  style?: CnlLogoStyle
+  color?: string
+  src?: string
+}
 
 export type CnlPanel = "create" | "policies" | "simulate" | "deploy"
 
@@ -114,8 +123,9 @@ export interface CairnAgentsLandingProps {
   /** "\n" breaks the line. Pass it in braces so the newline is real. */
   title?: string
   subtitle?: string
-  /** The hero button. Without an href it opens the dialog. */
   primaryAction?: CnlLink
+  onPrimary?: () => void
+  onBookingClick?: () => void
   /** Interactive slot rendered right beneath the hero CTA inside the hero section. */
   heroSlot?: React.ReactNode
   scenarios?: CnlScenario[]
@@ -646,8 +656,25 @@ const CNL_CSS = `
 .cnl-live::before{content:"";width:6px;height:6px;border-radius:50%;background:#4ade80;box-shadow:0 0 0 3px rgba(74,222,128,.25);animation:cnl-pulse 2s ease-in-out infinite}
 .cnl-live b{font-weight:600;font-variant-numeric:tabular-nums}
 
-.cnl-logos{padding:84px 0 24px;text-align:center}
-.cnl-logos-label{font-size:13px;color:var(--cnl-faint);margin-bottom:30px;padding:0 20px}
+.cnl-logos{padding:72px 24px 36px;text-align:center;max-width:1120px;margin:0 auto}
+.cnl-logos-label{font-size:15px;font-weight:600;color:var(--cnl-ink);margin-bottom:18px;padding:0 12px}
+.cnl-dir-filters{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-bottom:24px}
+.cnl-dir-chip{min-height:40px;padding:0 16px;border-radius:999px;font-size:14px;font-weight:600;border:1.5px solid var(--cnl-line);background:var(--cnl-card);color:var(--cnl-card-ink);transition:background-color .2s,color .2s,border-color .2s}
+.cnl-dir-chip:hover{border-color:var(--cnl-agent)}
+.cnl-dir-chip[aria-pressed=true]{background:var(--cnl-agent);color:#fff;border-color:var(--cnl-agent)}
+.cnl-dir-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px;text-align:left}
+.cnl-dir-card{display:flex;flex-direction:column;justify-content:space-between;gap:8px;padding:18px 20px;border-radius:14px;background:var(--cnl-card);color:var(--cnl-card-ink);border:1px solid var(--cnl-card-line);box-shadow:0 6px 20px -14px rgba(0,0,0,.18)}
+.cnl-dir-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.cnl-dir-card .cnl-wm{white-space:normal;line-height:1.25;font-size:16px}
+.cnl-dir-card .cnl-wm-script{font-size:18px;padding-bottom:0}
+.cnl-dir-card .cnl-wm-badge{letter-spacing:.08em;font-size:13px;font-weight:700}
+.cnl-dir-card .cnl-wm-heavy{font-size:16px;font-weight:700;letter-spacing:-.02em}
+.cnl-dir-card .cnl-wm-round{font-size:16px;font-weight:700}
+.cnl-dir-card .cnl-wm-mono{font-size:14px;letter-spacing:.06em}
+.cnl-dir-card .cnl-wm-serif{font-size:17px;font-variant:normal;font-weight:600}
+.cnl-dir-city{flex:none;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700;background:color-mix(in oklab,var(--cnl-agent) 13%,transparent);color:var(--cnl-agent)}
+.cnl-dir-meta{font-size:13.5px;color:var(--cnl-card-mute);font-weight:500}
+.cnl-dir-specs{font-size:12.5px;color:var(--cnl-faint)}
 .cnl-marquee{position:relative;overflow:hidden;-webkit-mask-image:linear-gradient(90deg,transparent,#000 14%,#000 86%,transparent);mask-image:linear-gradient(90deg,transparent,#000 14%,#000 86%,transparent)}
 .cnl-track{display:flex;align-items:center;width:max-content;animation:cnl-marquee 42s linear infinite}
 .cnl-marquee:hover .cnl-track{animation-play-state:paused}
@@ -1631,11 +1658,13 @@ function Hero({
         ) : null}
       </div>
       {heroSlot}
-      <div className="cnl-hero-stage" data-hero-stage="">
-        <Vista className="cnl-hero-vista" src={image} tones={tones} eager style={{ height: "clamp(460px, calc(" + height + " * 0.66), 860px)" }}>
-          <HeroChat scenarios={scenarios} brand={brand} reduced={reduced} liveCalls={liveCalls} onNav={onNav} />
-        </Vista>
-      </div>
+      {scenarios.length > 0 ? (
+        <div className="cnl-hero-stage" data-hero-stage="">
+          <Vista className="cnl-hero-vista" src={image} tones={tones} eager style={{ height: "clamp(460px, calc(" + height + " * 0.66), 860px)" }}>
+            <HeroChat scenarios={scenarios} brand={brand} reduced={reduced} liveCalls={liveCalls} onNav={onNav} />
+          </Vista>
+        </div>
+      ) : null}
     </section>
   )
 }
@@ -1698,22 +1727,77 @@ function Wordmark({ logo }: { logo: CnlLogo }) {
 }
 
 function Logos({ logos, label }: { logos: CnlLogo[]; label: string }) {
+  const cities = React.useMemo(
+    () => Array.from(new Set(logos.map((l) => l.city).filter((c): c is string => Boolean(c)))),
+    [logos],
+  )
+  const [selectedCity, setSelectedCity] = React.useState<string>("All")
+  const visible = selectedCity === "All" ? logos : logos.filter((l) => l.city === selectedCity)
+
   return (
     <section className="cnl-logos" data-sec="customers" aria-label="Hospital networks">
       {label ? (
-        <p className="cnl-logos-label" data-reveal="">
+        <p className="cnl-logos-label">
           {label}
         </p>
       ) : null}
-      <div className="cnl-marquee" data-reveal="">
-        <ul className="cnl-track">
-          {logos.concat(logos).map((l, k) => (
-            <li key={k} className="cnl-logo" aria-hidden={k >= logos.length ? true : undefined} title={l.name}>
-              <Wordmark logo={l} />
-            </li>
-          ))}
-        </ul>
-      </div>
+      {cities.length > 0 ? (
+        <>
+          <div className="cnl-dir-filters" role="group" aria-label="Filter hospitals by city" data-testid="home-city-filters">
+            <button
+              type="button"
+              className="cnl-dir-chip"
+              aria-pressed={selectedCity === "All"}
+              onClick={() => setSelectedCity("All")}
+            >
+              All Cities ({logos.length})
+            </button>
+            {cities.map((city) => {
+              const count = logos.filter((l) => l.city === city).length
+              return (
+                <button
+                  key={city}
+                  type="button"
+                  className="cnl-dir-chip"
+                  aria-pressed={selectedCity === city}
+                  onClick={() => setSelectedCity(city)}
+                >
+                  {city} ({count})
+                </button>
+              )
+            })}
+          </div>
+          <ul className="cnl-dir-grid" data-testid="home-hospital-list">
+            {visible.map((l, k) => (
+              <li key={l.id || `${l.name}-${k}`} className="cnl-dir-card">
+                <div className="cnl-dir-card-head">
+                  <Wordmark logo={l} />
+                  {l.city ? <span className="cnl-dir-city">{l.city}</span> : null}
+                </div>
+                {l.area ? (
+                  <p className="cnl-dir-meta">
+                    {l.area}
+                    {l.city ? `, ${l.city}` : ""}
+                  </p>
+                ) : null}
+                {l.specialities && l.specialities.length > 0 ? (
+                  <p className="cnl-dir-specs">{l.specialities.join(" · ")}</p>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <div className="cnl-marquee" data-reveal="">
+          <ul className="cnl-track">
+            {logos.concat(logos).map((l, k) => (
+              <li key={k} className="cnl-logo" aria-hidden={k >= logos.length ? true : undefined} title={l.name}>
+                <Wordmark logo={l} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </section>
   )
 }
@@ -2426,7 +2510,11 @@ function Stats({ kicker, title, items, reduced }: { kicker?: string; title?: str
       nums.forEach((el, k) => {
         const s = items[k]
         if (!s) return
-        const o = { v: s.from != null ? s.from : 0 }
+        if (s.from == null) {
+          el.textContent = fmt(s, s.value)
+          return
+        }
+        const o = { v: s.from }
         el.textContent = fmt(s, o.v)
         gsap.to(o, {
           v: s.value,
@@ -2617,7 +2705,6 @@ function Footer({ brand, logo, data, onNav }: { brand: string; logo?: React.Reac
             <span>{brand}</span>
           </span>
           {data.tagline ? <p>{data.tagline}</p> : null}
-          <span className="cnl-status">CareCall helpline active</span>
         </div>
         {(data.columns || []).map((c) => (
           <div key={c.title} className="cnl-foot-col">
@@ -2642,10 +2729,9 @@ function Footer({ brand, logo, data, onNav }: { brand: string; logo?: React.Reac
           © {new Date().getFullYear()} {brand} Health.
           {data.note ? " · " + data.note : ""}
         </span>
-        <nav aria-label="Legal">
-          <a href="#carecall" onClick={(e) => onNav("#carecall", e)}>Privacy</a>
-          <a href="#carecall" onClick={(e) => onNav("#carecall", e)}>Terms</a>
-          <a href="#carecall" onClick={(e) => onNav("#carecall", e)}>Safety</a>
+        <nav aria-label="Safety">
+          <a href="#carecall" onClick={(e) => onNav("#carecall", e)}>Voice Assistant</a>
+          <a href="#booking" onClick={(e) => onNav("#booking", e)}>Book a Visit</a>
         </nav>
       </div>
     </footer>
@@ -2769,7 +2855,7 @@ function TalkDialog({ brand, volumes, onClose, onTalk }: { brand: string; volume
 
 /* ------------------------------------------------------------------ page */
 
-export default function CairnAgentsLanding({
+export function CairnAgentsLanding({
   brand = "Cairn",
   logo,
   nav = DEFAULT_NAV,
@@ -2797,6 +2883,8 @@ export default function CairnAgentsLanding({
   volumes = DEFAULT_VOLUMES,
   onTalk,
   onSubscribe,
+  onPrimary,
+  onBookingClick,
   className,
   style,
 }: CairnAgentsLandingProps) {
@@ -2808,14 +2896,20 @@ export default function CairnAgentsLanding({
 
   const go = React.useCallback(
     (href: string | undefined, e?: React.MouseEvent) => {
-      if (!href || href.charAt(0) !== "#") return
+      if (!href) return
+      if (onBookingClick && (href === "#booking" || href === "#book-doctor")) {
+        if (e) e.preventDefault()
+        onBookingClick()
+        return
+      }
+      if (href.charAt(0) !== "#") return
       const root = rootRef.current
       const el = root && (root.querySelector('[data-sec="' + href.slice(1) + '"]') as HTMLElement | null)
       if (!el) return
       if (e) e.preventDefault()
       el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" })
     },
-    [reduced],
+    [reduced, onBookingClick],
   )
 
   useIso(() => {
@@ -2839,7 +2933,9 @@ export default function CairnAgentsLanding({
           .from(q(".cnl-nav"), { y: -24, autoAlpha: 0, duration: 1, clearProps: "transform,opacity,visibility" })
           .from(q("[data-line]"), { yPercent: 115, rotate: 2.5, duration: 1.3, stagger: 0.1 }, 0.1)
           .from(q(".cnl-hero-copy [data-intro]"), { y: 18, autoAlpha: 0, duration: 1.1, stagger: 0.08 }, 0.3)
-          .from(q("[data-hero-stage]"), { y: 110, autoAlpha: 0, scale: 0.94, duration: 1.6 }, 0.35)
+        if (q("[data-hero-stage]").length > 0) {
+          intro.from(q("[data-hero-stage]"), { y: 110, autoAlpha: 0, scale: 0.94, duration: 1.6 }, 0.35)
+        }
 
         const hv = r.querySelector(".cnl-hero-vista") as HTMLElement | null
         if (hv) {
@@ -2925,12 +3021,12 @@ export default function CairnAgentsLanding({
           title={title}
           subtitle={subtitle}
           primary={primaryAction}
-          onPrimary={() => setTalk(true)}
+          onPrimary={() => (onPrimary ? onPrimary() : setTalk(true))}
           heroSlot={heroSlot}
           image={img.hero}
           tones={pal.ridges}
           height={height}
-          scenarios={scenarios.length ? scenarios : DEFAULT_SCENARIOS}
+          scenarios={scenarios}
           brand={brand}
           reduced={reduced}
           liveCalls={liveCalls}
@@ -2948,3 +3044,5 @@ export default function CairnAgentsLanding({
     </div>
   )
 }
+
+export default CairnAgentsLanding;

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type {
   AppointmentRecord,
@@ -6,8 +7,14 @@ import type {
   DoctorRecord,
   HospitalRecord,
   PatientRecord,
+  SavedBookingSession,
+  SavedConversationState,
   SlotRecord,
 } from "../types/laya.ts";
+import {
+  isUpcomingAppointment,
+  parseAppointmentTimestamp,
+} from "../utils/bookingPersistence.ts";
 
 const SEED_HOSPITALS: HospitalRecord[] = [
   {
@@ -16,6 +23,8 @@ const SEED_HOSPITALS: HospitalRecord[] = [
     city: "Hyderabad",
     area: "Banjara Hills",
     address: "Road No. 1, Banjara Hills, Hyderabad, Telangana 500034",
+    lat: 17.415,
+    lon: 78.435,
     specialities: ["Cardiology", "General Medicine", "Neurology"],
     phone: "+91 40 6165 6565",
     appointmentInfo: "OPD Mon–Sat 9:00 AM to 6:30 PM. Senior citizen priority desk available.",
@@ -29,6 +38,8 @@ const SEED_HOSPITALS: HospitalRecord[] = [
     city: "Hyderabad",
     area: "Jubilee Hills",
     address: "Film Nagar, Jubilee Hills, Hyderabad, Telangana 500033",
+    lat: 17.427,
+    lon: 78.408,
     specialities: ["Cardiology", "Pulmonology", "Orthopedics"],
     phone: "+91 40 2360 7777",
     appointmentInfo: "OPD Mon–Sat 8:30 AM to 7:00 PM. Wheelchair assistance at Gate 2.",
@@ -42,6 +53,8 @@ const SEED_HOSPITALS: HospitalRecord[] = [
     city: "Hyderabad",
     area: "Somajiguda",
     address: "Raj Bhavan Road, Somajiguda, Hyderabad, Telangana 500082",
+    lat: 17.429,
+    lon: 78.455,
     specialities: ["Cardiology", "Ophthalmology", "General Medicine"],
     phone: "+91 40 4567 4567",
     appointmentInfo: "OPD Mon–Sat 9:00 AM to 5:30 PM. Morning fasting clinic 7:30 AM.",
@@ -55,6 +68,8 @@ const SEED_HOSPITALS: HospitalRecord[] = [
     city: "Bengaluru",
     area: "Old Airport Road",
     address: "98 HAL Old Airport Road, Bengaluru, Karnataka 560017",
+    lat: 12.959,
+    lon: 77.648,
     specialities: ["Cardiology", "Orthopedics", "Neurology"],
     phone: "+91 80 2502 4444",
     appointmentInfo: "OPD Mon–Sat 9:00 AM to 6:00 PM. Dedicated geriatric concierge.",
@@ -68,6 +83,8 @@ const SEED_HOSPITALS: HospitalRecord[] = [
     city: "Chennai",
     area: "Manapakkam",
     address: "4/112 Mount Poonamallee Road, Manapakkam, Chennai, Tamil Nadu 600089",
+    lat: 13.018,
+    lon: 77.174,
     specialities: ["Cardiology", "Orthopedics", "General Medicine"],
     phone: "+91 44 4200 2288",
     appointmentInfo: "OPD Mon–Sat 8:30 AM to 5:00 PM. Senior citizen check-in counter.",
@@ -81,6 +98,8 @@ const SEED_HOSPITALS: HospitalRecord[] = [
     city: "Vijayawada",
     area: "Ring Road",
     address: "ITI College Road, Jayaprakash Nagar, Vijayawada, Andhra Pradesh 520008",
+    lat: 16.506,
+    lon: 80.648,
     specialities: ["Cardiology", "General Medicine", "Pulmonology"],
     phone: "+91 866 247 2000",
     appointmentInfo: "OPD Mon–Sat 9:00 AM to 6:00 PM. Telugu-speaking care coordinators.",
@@ -94,6 +113,8 @@ const SEED_HOSPITALS: HospitalRecord[] = [
     city: "Delhi",
     area: "Saket",
     address: "1 & 2 Press Enclave Marg, Saket, New Delhi 110017",
+    lat: 28.527,
+    lon: 77.217,
     specialities: ["Cardiology", "Pulmonology", "Neurology"],
     phone: "+91 11 2651 5050",
     appointmentInfo: "OPD Mon–Sat 9:00 AM to 6:00 PM. Hindi & Punjabi care desk.",
@@ -194,54 +215,73 @@ const SEED_DOCTORS: DoctorRecord[] = [
   },
 ];
 
-const SEED_SLOTS: SlotRecord[] = [
-  { id: "SLOT-101-1", doctorId: "DR-101", date: "2026-11-29", time: "09:30 AM", period: "Morning", available: true },
-  { id: "SLOT-101-2", doctorId: "DR-101", date: "2026-11-29", time: "11:15 AM", period: "Morning", available: true },
-  { id: "SLOT-101-3", doctorId: "DR-101", date: "2026-11-29", time: "04:00 PM", period: "Evening", available: true },
-  { id: "SLOT-101-4", doctorId: "DR-101", date: "2026-11-30", time: "10:00 AM", period: "Morning", available: true },
-  { id: "SLOT-102-1", doctorId: "DR-102", date: "2026-11-29", time: "10:30 AM", period: "Morning", available: true },
-  { id: "SLOT-102-2", doctorId: "DR-102", date: "2026-11-30", time: "02:30 PM", period: "Afternoon", available: true },
-  { id: "SLOT-103-1", doctorId: "DR-103", date: "2026-11-29", time: "09:00 AM", period: "Morning", available: true },
-  { id: "SLOT-103-2", doctorId: "DR-103", date: "2026-11-29", time: "05:00 PM", period: "Evening", available: true },
-  { id: "SLOT-104-1", doctorId: "DR-104", date: "2026-11-29", time: "11:00 AM", period: "Morning", available: true },
-  { id: "SLOT-104-2", doctorId: "DR-104", date: "2026-11-30", time: "03:30 PM", period: "Afternoon", available: true },
-  { id: "SLOT-105-1", doctorId: "DR-105", date: "2026-11-29", time: "10:15 AM", period: "Morning", available: true },
-  { id: "SLOT-105-2", doctorId: "DR-105", date: "2026-11-30", time: "11:45 AM", period: "Morning", available: true },
-  { id: "SLOT-106-1", doctorId: "DR-106", date: "2026-11-29", time: "12:00 PM", period: "Afternoon", available: true },
-  { id: "SLOT-106-2", doctorId: "DR-106", date: "2026-11-30", time: "04:30 PM", period: "Evening", available: true },
-  { id: "SLOT-107-1", doctorId: "DR-107", date: "2026-11-29", time: "09:45 AM", period: "Morning", available: true },
-  { id: "SLOT-107-2", doctorId: "DR-107", date: "2026-11-30", time: "10:30 AM", period: "Morning", available: true },
-  { id: "SLOT-108-1", doctorId: "DR-108", date: "2026-11-29", time: "03:00 PM", period: "Afternoon", available: true },
-  { id: "SLOT-108-2", doctorId: "DR-108", date: "2026-11-30", time: "11:00 AM", period: "Morning", available: true },
-];
+function isoDateOffset(daysFromToday: number): string {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() + daysFromToday);
+  return d.toISOString().slice(0, 10);
+}
 
-const SEED_PATIENTS: PatientRecord[] = [
-  {
-    id: "PAT-001",
-    name: "Lakshmi Devi",
-    phone: "+91 98490 11223",
-    preferredLanguage: "Telugu",
-    createdAt: "2026-11-20T09:00:00.000Z",
-  },
-];
+function buildSeedSlots(): SlotRecord[] {
+  const day0 = isoDateOffset(0);
+  const day1 = isoDateOffset(1);
+  const day2 = isoDateOffset(2);
 
-const SEED_APPOINTMENTS: AppointmentRecord[] = [
-  {
-    id: "APT-1001",
-    patientId: "PAT-001",
-    patientName: "Lakshmi Devi",
-    patientPhone: "+91 98490 11223",
-    doctorId: "DR-103",
-    doctorName: "Dr. Ananya Deshmukh",
-    speciality: "General Medicine",
-    hospitalName: "Yashoda Heart & Eye Institute",
-    slotId: "SLOT-103-SEED",
-    date: "2026-11-30",
-    time: "10:30 AM",
-    status: "confirmed",
-    createdAt: "2026-11-27T10:15:00.000Z",
-  },
-];
+  return [
+    // DR-101 · Dr. Kavitha Rao (Cardiology, Hyderabad)
+    { id: "SLOT-101-1", doctorId: "DR-101", date: day0, time: "09:30 AM", period: "Morning", available: true },
+    { id: "SLOT-101-2", doctorId: "DR-101", date: day0, time: "11:15 AM", period: "Morning", available: true },
+    { id: "SLOT-101-3", doctorId: "DR-101", date: day0, time: "04:30 PM", period: "Evening", available: true },
+    { id: "SLOT-101-4", doctorId: "DR-101", date: day1, time: "10:00 AM", period: "Morning", available: true },
+    { id: "SLOT-101-5", doctorId: "DR-101", date: day1, time: "05:15 PM", period: "Evening", available: true },
+    { id: "SLOT-101-6", doctorId: "DR-101", date: day2, time: "09:30 AM", period: "Morning", available: true },
+
+    // DR-102 · Dr. Srinivasulu Reddy (Cardiology, Hyderabad)
+    { id: "SLOT-102-1", doctorId: "DR-102", date: day0, time: "10:30 AM", period: "Morning", available: true },
+    { id: "SLOT-102-2", doctorId: "DR-102", date: day0, time: "05:00 PM", period: "Evening", available: true },
+    { id: "SLOT-102-3", doctorId: "DR-102", date: day1, time: "11:00 AM", period: "Morning", available: true },
+    { id: "SLOT-102-4", doctorId: "DR-102", date: day2, time: "04:30 PM", period: "Evening", available: true },
+
+    // DR-103 · Dr. Ananya Deshmukh (General Medicine, Hyderabad)
+    { id: "SLOT-103-1", doctorId: "DR-103", date: day0, time: "09:00 AM", period: "Morning", available: true },
+    { id: "SLOT-103-2", doctorId: "DR-103", date: day0, time: "05:00 PM", period: "Evening", available: true },
+    { id: "SLOT-103-3", doctorId: "DR-103", date: day1, time: "10:30 AM", period: "Morning", available: true },
+    { id: "SLOT-103-4", doctorId: "DR-103", date: day2, time: "05:30 PM", period: "Evening", available: true },
+
+    // DR-104 · Dr. Rajeshwar Nair (Orthopedics, Bengaluru)
+    { id: "SLOT-104-1", doctorId: "DR-104", date: day0, time: "11:00 AM", period: "Morning", available: true },
+    { id: "SLOT-104-2", doctorId: "DR-104", date: day0, time: "05:15 PM", period: "Evening", available: true },
+    { id: "SLOT-104-3", doctorId: "DR-104", date: day1, time: "09:45 AM", period: "Morning", available: true },
+    { id: "SLOT-104-4", doctorId: "DR-104", date: day2, time: "04:45 PM", period: "Evening", available: true },
+
+    // DR-105 · Dr. Meenakshi Iyer (Ophthalmology, Hyderabad)
+    { id: "SLOT-105-1", doctorId: "DR-105", date: day0, time: "10:15 AM", period: "Morning", available: true },
+    { id: "SLOT-105-2", doctorId: "DR-105", date: day0, time: "04:15 PM", period: "Evening", available: true },
+    { id: "SLOT-105-3", doctorId: "DR-105", date: day1, time: "11:45 AM", period: "Morning", available: true },
+    { id: "SLOT-105-4", doctorId: "DR-105", date: day2, time: "05:00 PM", period: "Evening", available: true },
+
+    // DR-106 · Dr. Harishankar Sharma (Neurology, Delhi)
+    { id: "SLOT-106-1", doctorId: "DR-106", date: day0, time: "10:00 AM", period: "Morning", available: true },
+    { id: "SLOT-106-2", doctorId: "DR-106", date: day0, time: "04:30 PM", period: "Evening", available: true },
+    { id: "SLOT-106-3", doctorId: "DR-106", date: day1, time: "11:30 AM", period: "Morning", available: true },
+    { id: "SLOT-106-4", doctorId: "DR-106", date: day2, time: "05:30 PM", period: "Evening", available: true },
+
+    // DR-107 · Dr. Lakshmi Narayana (Cardiology, Vijayawada)
+    { id: "SLOT-107-1", doctorId: "DR-107", date: day0, time: "09:45 AM", period: "Morning", available: true },
+    { id: "SLOT-107-2", doctorId: "DR-107", date: day0, time: "05:00 PM", period: "Evening", available: true },
+    { id: "SLOT-107-3", doctorId: "DR-107", date: day1, time: "10:30 AM", period: "Morning", available: true },
+    { id: "SLOT-107-4", doctorId: "DR-107", date: day2, time: "04:45 PM", period: "Evening", available: true },
+
+    // DR-108 · Dr. Farhan Siddiqui (Pulmonology, Hyderabad)
+    { id: "SLOT-108-1", doctorId: "DR-108", date: day0, time: "10:45 AM", period: "Morning", available: true },
+    { id: "SLOT-108-2", doctorId: "DR-108", date: day0, time: "05:30 PM", period: "Evening", available: true },
+    { id: "SLOT-108-3", doctorId: "DR-108", date: day1, time: "11:00 AM", period: "Morning", available: true },
+    { id: "SLOT-108-4", doctorId: "DR-108", date: day2, time: "04:15 PM", period: "Evening", available: true },
+  ];
+}
+
+const SEED_PATIENTS: PatientRecord[] = [];
+
+const SEED_APPOINTMENTS: AppointmentRecord[] = [];
 
 const EMERGENCY_PATTERNS = [
   /\bchest\s*pain\b/i,
@@ -289,14 +329,52 @@ export function detectMedicalEmergency(message: string): {
   return { triggered: false };
 }
 
+export function createDefaultConversations(): SavedConversationState {
+  return {
+    homeMessages: [],
+    homeLanguageCode: "te",
+    bookingSession: {
+      step: "hospital",
+      selectedHospitalId: null,
+      selectedDoctorId: null,
+      selectedDate: "",
+      selectedSlotId: null,
+      patientName: "",
+      languageCode: "en",
+      messages: [],
+      updatedAt: "",
+    },
+  };
+}
+
 export function createSeedState(): CareCallDatabaseState {
   return {
     hospitals: structuredClone(SEED_HOSPITALS),
     doctors: structuredClone(SEED_DOCTORS),
-    slots: structuredClone(SEED_SLOTS),
+    slots: buildSeedSlots(),
     patients: structuredClone(SEED_PATIENTS),
     appointments: structuredClone(SEED_APPOINTMENTS),
+    conversations: createDefaultConversations(),
   };
+}
+
+export function resolveStoreDbPath(): string {
+  if (process.env.CARECALL_DB_PATH?.trim()) {
+    return path.resolve(process.env.CARECALL_DB_PATH.trim());
+  }
+  const bundledPath = path.resolve(process.cwd(), "data", "laya-db.json");
+  if (process.env.VERCEL === "1" || process.env.VERCEL === "true") {
+    const tmpPath = path.join(os.tmpdir(), "laya-db.json");
+    if (!fs.existsSync(tmpPath) && fs.existsSync(bundledPath)) {
+      try {
+        fs.copyFileSync(bundledPath, tmpPath);
+      } catch {
+        // Ignore seed copy failure; HealthcareStore will initialize from createSeedState()
+      }
+    }
+    return tmpPath;
+  }
+  return bundledPath;
 }
 
 export class HealthcareStore {
@@ -310,13 +388,102 @@ export class HealthcareStore {
         const raw = fs.readFileSync(persistPath, "utf8");
         const parsed = JSON.parse(raw) as Partial<CareCallDatabaseState>;
         const seed = createSeedState();
+        const now = new Date();
+
+        const rawAppointments = Array.isArray(parsed.appointments)
+          ? parsed.appointments
+          : seed.appointments;
+        const cleanAppointments = rawAppointments.filter((appt) =>
+          isUpcomingAppointment(appt, now),
+        );
+
+        const todayIso = isoDateOffset(0);
+        const rawSlots = parsed.slots?.length ? parsed.slots : seed.slots;
+        const futureExisting = rawSlots.filter((slot) => slot.date >= todayIso);
+        const hasOnlyStaleSlots = futureExisting.length < seed.slots.length;
+        const existingSlotIds = new Set(futureExisting.map((s) => s.id));
+        const missingSeedSlots = seed.slots.filter((s) => !existingSlotIds.has(s.id));
+        const migratedSlots = [...futureExisting, ...missingSeedSlots];
+
+        const bookedSlotIds = new Set(cleanAppointments.map((a) => a.slotId));
+        const finalSlots = (migratedSlots.length ? migratedSlots : seed.slots).map(
+          (slot) => ({
+            ...slot,
+            available: bookedSlotIds.has(slot.id) ? false : slot.available,
+          }),
+        );
+
+        const defaultConv = createDefaultConversations();
+        const rawPatients = Array.isArray(parsed.patients) ? parsed.patients : [];
+        const cleanPatients = rawPatients.filter(
+          (p) =>
+            !(
+              p.id === "PAT-001" &&
+              p.name === "Lakshmi Devi" &&
+              !cleanAppointments.some((a) => a.patientId === p.id)
+            ),
+        );
+
+        const parsedConv = parsed.conversations;
+        const bookingSess = parsedConv?.bookingSession;
+        const mergedConv: SavedConversationState = {
+          homeMessages: Array.isArray(parsedConv?.homeMessages)
+            ? parsedConv.homeMessages
+            : [],
+          homeLanguageCode:
+            typeof parsedConv?.homeLanguageCode === "string"
+              ? parsedConv.homeLanguageCode
+              : defaultConv.homeLanguageCode,
+          bookingSession: {
+            step:
+              bookingSess?.step === "hospital" ||
+              bookingSess?.step === "slot" ||
+              bookingSess?.step === "confirm" ||
+              bookingSess?.step === "done"
+                ? bookingSess.step
+                : "hospital",
+            selectedHospitalId: bookingSess?.selectedHospitalId ?? null,
+            selectedDoctorId: bookingSess?.selectedDoctorId ?? null,
+            selectedDate:
+              typeof bookingSess?.selectedDate === "string"
+                ? bookingSess.selectedDate
+                : "",
+            selectedSlotId: bookingSess?.selectedSlotId ?? null,
+            patientName:
+              typeof bookingSess?.patientName === "string"
+                ? bookingSess.patientName
+                : "",
+            languageCode:
+              typeof bookingSess?.languageCode === "string"
+                ? bookingSess.languageCode
+                : "en",
+            messages: Array.isArray(bookingSess?.messages)
+              ? bookingSess.messages
+              : [],
+            updatedAt:
+              typeof bookingSess?.updatedAt === "string"
+                ? bookingSess.updatedAt
+                : "",
+          },
+        };
+
         this.state = {
           hospitals: parsed.hospitals?.length ? parsed.hospitals : seed.hospitals,
           doctors: parsed.doctors?.length ? parsed.doctors : seed.doctors,
-          slots: parsed.slots?.length ? parsed.slots : seed.slots,
-          patients: parsed.patients?.length ? parsed.patients : seed.patients,
-          appointments: parsed.appointments ?? seed.appointments,
+          slots: finalSlots,
+          patients: cleanPatients,
+          appointments: cleanAppointments,
+          conversations: mergedConv,
         };
+
+        if (
+          cleanAppointments.length !== rawAppointments.length ||
+          cleanPatients.length !== rawPatients.length ||
+          hasOnlyStaleSlots ||
+          finalSlots.length !== rawSlots.length
+        ) {
+          this.save();
+        }
       } catch {
         this.state = createSeedState();
         this.save();
@@ -329,15 +496,65 @@ export class HealthcareStore {
 
   private save() {
     if (!this.persistPath) return;
-    const dir = path.dirname(this.persistPath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+    try {
+      const dir = path.dirname(this.persistPath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(this.persistPath, JSON.stringify(this.state, null, 2), "utf8");
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "EROFS" || code === "EACCES" || code === "EPERM") {
+        // On read-only serverless filesystems, keep state in memory without crashing
+        this.persistPath = null;
+        return;
+      }
+      throw err;
     }
-    fs.writeFileSync(this.persistPath, JSON.stringify(this.state, null, 2), "utf8");
   }
 
   getState(): CareCallDatabaseState {
     return structuredClone(this.state);
+  }
+
+  getConversations(): SavedConversationState {
+    if (!this.state.conversations) {
+      this.state.conversations = createDefaultConversations();
+    }
+    return structuredClone(this.state.conversations);
+  }
+
+  saveConversations(
+    patch: Partial<{
+      homeMessages: SavedConversationState["homeMessages"];
+      homeLanguageCode: string;
+      bookingSession: Partial<SavedBookingSession>;
+    }>,
+  ): SavedConversationState {
+    const current = this.getConversations();
+    const next: SavedConversationState = {
+      homeMessages: Array.isArray(patch.homeMessages)
+        ? patch.homeMessages.slice(-60)
+        : current.homeMessages,
+      homeLanguageCode:
+        typeof patch.homeLanguageCode === "string"
+          ? patch.homeLanguageCode
+          : current.homeLanguageCode,
+      bookingSession: patch.bookingSession
+        ? {
+            ...current.bookingSession,
+            ...patch.bookingSession,
+            messages: Array.isArray(patch.bookingSession.messages)
+              ? patch.bookingSession.messages.slice(-60)
+              : current.bookingSession.messages,
+            updatedAt:
+              patch.bookingSession.updatedAt || new Date().toISOString(),
+          }
+        : current.bookingSession,
+    };
+    this.state.conversations = next;
+    this.save();
+    return structuredClone(next);
   }
 
   searchDoctors(speciality?: string, language?: string): DoctorRecord[] {
@@ -380,6 +597,7 @@ export class HealthcareStore {
   getAvailableSlots(doctorId: string, date?: string): SlotRecord[] {
     const docId = doctorId.trim().toUpperCase();
     const dateFilter = (date || "").trim();
+    const nowMs = Date.now();
     return this.state.slots.filter((slot) => {
       const idMatch =
         slot.doctorId.toUpperCase() === docId ||
@@ -389,8 +607,48 @@ export class HealthcareStore {
             d.name.toLowerCase().includes(doctorId.trim().toLowerCase()),
         );
       const dateMatch = !dateFilter || slot.date === dateFilter;
-      return idMatch && dateMatch && slot.available;
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const isFuture = slot.date >= todayStr;
+      return idMatch && dateMatch && slot.available && isFuture;
     });
+  }
+
+  ensureBookingPatient(
+    name?: string,
+    phone?: string,
+    preferredLanguage: string = "English",
+  ): PatientRecord {
+    const cleanName = (name || "").trim() || "Walk-in Patient";
+    const cleanPhone = (phone || "").trim();
+    const cleanLang = preferredLanguage.trim() || "English";
+
+    const existing = this.state.patients.find((p) =>
+      cleanPhone
+        ? p.phone.replace(/\s+/g, "") === cleanPhone.replace(/\s+/g, "")
+        : p.name.toLowerCase() === cleanName.toLowerCase(),
+    );
+    if (existing) {
+      existing.name = cleanName;
+      existing.preferredLanguage = cleanLang;
+      this.save();
+      return structuredClone(existing);
+    }
+
+    const maxPatNum = this.state.patients.reduce((max, p) => {
+      const n = Number(p.id.replace(/\D/g, ""));
+      return Number.isFinite(n) ? Math.max(max, n) : max;
+    }, 0);
+
+    const patient: PatientRecord = {
+      id: `PAT-${String(maxPatNum + 1).padStart(3, "0")}`,
+      name: cleanName,
+      phone: cleanPhone,
+      preferredLanguage: cleanLang,
+      createdAt: new Date().toISOString(),
+    };
+    this.state.patients.push(patient);
+    this.save();
+    return structuredClone(patient);
   }
 
   registerPatient(
@@ -416,8 +674,13 @@ export class HealthcareStore {
       return { patient: structuredClone(existing), alreadyExists: true };
     }
 
+    const maxPatNum = this.state.patients.reduce((max, p) => {
+      const n = Number(p.id.replace(/\D/g, ""));
+      return Number.isFinite(n) ? Math.max(max, n) : max;
+    }, 0);
+
     const patient: PatientRecord = {
-      id: `PAT-${String(this.state.patients.length + 1).padStart(3, "0")}`,
+      id: `PAT-${String(maxPatNum + 1).padStart(3, "0")}`,
       name: cleanName,
       phone: cleanPhone,
       preferredLanguage: cleanLang,
@@ -459,8 +722,13 @@ export class HealthcareStore {
 
     slot.available = false;
 
+    const maxAptNum = this.state.appointments.reduce((max, a) => {
+      const num = Number(a.id.replace(/\D/g, ""));
+      return Number.isFinite(num) ? Math.max(max, num) : max;
+    }, 1001);
+
     const appointment: AppointmentRecord = {
-      id: `APT-${1001 + this.state.appointments.length}`,
+      id: `APT-${maxAptNum + 1}`,
       patientId: patient.id,
       patientName: patient.name,
       patientPhone: patient.phone,
@@ -480,23 +748,31 @@ export class HealthcareStore {
   }
 
   cancelAppointment(appointmentId: string): AppointmentRecord {
-    const appt = this.state.appointments.find(
-      (a) => a.id.toUpperCase() === appointmentId.trim().toUpperCase(),
+    const targetId = appointmentId.trim().toUpperCase();
+    const idx = this.state.appointments.findIndex(
+      (a) => a.id.toUpperCase() === targetId,
     );
-    if (!appt) {
+    if (idx === -1) {
       throw new Error(`Appointment ${appointmentId} was not found.`);
     }
+    const appt = this.state.appointments[idx];
     if (appt.status === "cancelled") {
       throw new Error(`Appointment ${appointmentId} is already cancelled.`);
     }
 
-    appt.status = "cancelled";
+    const cancelledRecord: AppointmentRecord = {
+      ...appt,
+      status: "cancelled",
+    };
+
+    // Remove the cancelled appointment from active/upcoming storage and free its slot
+    this.state.appointments.splice(idx, 1);
     const slot = this.state.slots.find((s) => s.id === appt.slotId);
     if (slot) {
       slot.available = true;
     }
     this.save();
-    return structuredClone(appt);
+    return cancelledRecord;
   }
 
   rescheduleAppointment(
@@ -535,5 +811,42 @@ export class HealthcareStore {
     appt.status = "rescheduled";
     this.save();
     return structuredClone(appt);
+  }
+
+  syncClientBookings(
+    mirroredAppointments: AppointmentRecord[],
+    mirroredPatients: PatientRecord[] = [],
+  ): CareCallDatabaseState {
+    const now = new Date();
+    let changed = false;
+
+    for (const patient of mirroredPatients) {
+      if (
+        patient?.id &&
+        patient?.name &&
+        !this.state.patients.some((p) => p.id === patient.id)
+      ) {
+        this.state.patients.push(structuredClone(patient));
+        changed = true;
+      }
+    }
+
+    for (const appt of mirroredAppointments) {
+      if (!appt?.id || !isUpcomingAppointment(appt, now)) continue;
+      if (this.state.appointments.some((existing) => existing.id === appt.id)) {
+        continue;
+      }
+      const slot = this.state.slots.find((s) => s.id === appt.slotId);
+      if (slot && slot.available) {
+        slot.available = false;
+      }
+      this.state.appointments.push(structuredClone(appt));
+      changed = true;
+    }
+
+    if (changed) {
+      this.save();
+    }
+    return this.getState();
   }
 }
