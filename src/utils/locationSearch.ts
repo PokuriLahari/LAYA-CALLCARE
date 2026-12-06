@@ -2,7 +2,7 @@ import type {
   HospitalRecord,
   LiveHospitalItem,
   LiveWebHospitalFallback,
-} from "../types/laya";
+} from "../types/laya.ts";
 
 export type LiveSearchStatus =
   | "idle"

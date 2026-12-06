@@ -1,5 +1,5 @@
-import type { AppointmentRecord, PatientRecord } from "../types/laya";
-import { formatIstDateReadable, getIstNowParts } from "./istTime";
+import type { AppointmentRecord, PatientRecord } from "../types/laya.ts";
+import { formatIstDateReadable, getIstNowParts } from "./istTime.ts";
 
 export const BOOKING_STORAGE_KEY = "laya_carecall_bookings_v1";
 export const WELCOME_LANGUAGE_STORAGE_KEY = "laya_carecall_welcome_lang_v1";

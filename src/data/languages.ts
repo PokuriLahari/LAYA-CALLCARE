@@ -1,4 +1,4 @@
-import type { SupportedLanguage } from "../types/laya";
+import type { SupportedLanguage } from "../types/laya.ts";
 
 export const INDIAN_LANGUAGES: SupportedLanguage[] = [
   {
