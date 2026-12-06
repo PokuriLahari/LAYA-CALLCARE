@@ -296,57 +296,137 @@
   ],
   "slots": [
     {
-      "id": "SLOT-101-4",
-      "doctorId": "DR-101",
-      "date": "2026-12-05",
-      "time": "10:00 AM",
+      "id": "SLOT-103-1",
+      "doctorId": "DR-103",
+      "date": "2026-12-06",
+      "time": "09:00 AM",
       "period": "Morning",
       "available": true
     },
     {
-      "id": "SLOT-101-5",
+      "id": "SLOT-101-1",
       "doctorId": "DR-101",
-      "date": "2026-12-05",
-      "time": "05:15 PM",
-      "period": "Evening",
-      "available": true
-    },
-    {
-      "id": "SLOT-101-6",
-      "doctorId": "DR-101",
-      "date": "2026-12-07",
+      "date": "2026-12-06",
       "time": "09:30 AM",
       "period": "Morning",
       "available": true
     },
     {
-      "id": "SLOT-102-3",
-      "doctorId": "DR-102",
-      "date": "2026-12-05",
-      "time": "11:00 AM",
+      "id": "SLOT-107-1",
+      "doctorId": "DR-107",
+      "date": "2026-12-06",
+      "time": "09:45 AM",
       "period": "Morning",
       "available": true
     },
     {
-      "id": "SLOT-102-4",
-      "doctorId": "DR-102",
-      "date": "2026-12-07",
-      "time": "04:30 PM",
-      "period": "Evening",
+      "id": "SLOT-106-1",
+      "doctorId": "DR-106",
+      "date": "2026-12-06",
+      "time": "10:00 AM",
+      "period": "Morning",
       "available": true
     },
     {
-      "id": "SLOT-103-3",
-      "doctorId": "DR-103",
-      "date": "2026-12-05",
+      "id": "SLOT-105-1",
+      "doctorId": "DR-105",
+      "date": "2026-12-06",
+      "time": "10:15 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-102-1",
+      "doctorId": "DR-102",
+      "date": "2026-12-06",
       "time": "10:30 AM",
       "period": "Morning",
       "available": true
     },
     {
-      "id": "SLOT-103-4",
+      "id": "SLOT-108-1",
+      "doctorId": "DR-108",
+      "date": "2026-12-06",
+      "time": "10:45 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-104-1",
+      "doctorId": "DR-104",
+      "date": "2026-12-06",
+      "time": "11:00 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-101-2",
+      "doctorId": "DR-101",
+      "date": "2026-12-06",
+      "time": "11:15 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-105-2",
+      "doctorId": "DR-105",
+      "date": "2026-12-06",
+      "time": "04:15 PM",
+      "period": "Evening",
+      "available": true
+    },
+    {
+      "id": "SLOT-101-3",
+      "doctorId": "DR-101",
+      "date": "2026-12-06",
+      "time": "04:30 PM",
+      "period": "Evening",
+      "available": true
+    },
+    {
+      "id": "SLOT-106-2",
+      "doctorId": "DR-106",
+      "date": "2026-12-06",
+      "time": "04:30 PM",
+      "period": "Evening",
+      "available": true
+    },
+    {
+      "id": "SLOT-102-2",
+      "doctorId": "DR-102",
+      "date": "2026-12-06",
+      "time": "05:00 PM",
+      "period": "Evening",
+      "available": true
+    },
+    {
+      "id": "SLOT-103-2",
       "doctorId": "DR-103",
-      "date": "2026-12-07",
+      "date": "2026-12-06",
+      "time": "05:00 PM",
+      "period": "Evening",
+      "available": true
+    },
+    {
+      "id": "SLOT-107-2",
+      "doctorId": "DR-107",
+      "date": "2026-12-06",
+      "time": "05:00 PM",
+      "period": "Evening",
+      "available": true
+    },
+    {
+      "id": "SLOT-104-2",
+      "doctorId": "DR-104",
+      "date": "2026-12-06",
+      "time": "05:15 PM",
+      "period": "Evening",
+      "available": true
+    },
+    {
+      "id": "SLOT-108-2",
+      "doctorId": "DR-108",
+      "date": "2026-12-06",
       "time": "05:30 PM",
       "period": "Evening",
       "available": true
@@ -354,224 +434,281 @@
     {
       "id": "SLOT-104-3",
       "doctorId": "DR-104",
-      "date": "2026-12-05",
+      "date": "2026-12-07",
       "time": "09:45 AM",
       "period": "Morning",
       "available": true
     },
     {
-      "id": "SLOT-104-4",
-      "doctorId": "DR-104",
+      "id": "SLOT-101-4",
+      "doctorId": "DR-101",
+      "date": "2026-12-07",
+      "time": "10:00 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-103-3",
+      "doctorId": "DR-103",
+      "date": "2026-12-07",
+      "time": "10:30 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-107-3",
+      "doctorId": "DR-107",
+      "date": "2026-12-07",
+      "time": "10:30 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-102-3",
+      "doctorId": "DR-102",
+      "date": "2026-12-07",
+      "time": "11:00 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-108-3",
+      "doctorId": "DR-108",
+      "date": "2026-12-07",
+      "time": "11:00 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-106-3",
+      "doctorId": "DR-106",
+      "date": "2026-12-07",
+      "time": "11:30 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-105-3",
+      "doctorId": "DR-105",
+      "date": "2026-12-07",
+      "time": "11:45 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-105-5",
+      "doctorId": "DR-105",
+      "date": "2026-12-07",
+      "time": "04:30 PM",
+      "period": "Evening",
+      "available": true
+    },
+    {
+      "id": "SLOT-103-5",
+      "doctorId": "DR-103",
       "date": "2026-12-07",
       "time": "04:45 PM",
       "period": "Evening",
       "available": true
     },
     {
-      "id": "SLOT-105-3",
-      "doctorId": "DR-105",
-      "date": "2026-12-05",
-      "time": "11:45 AM",
-      "period": "Morning",
+      "id": "SLOT-106-5",
+      "doctorId": "DR-106",
+      "date": "2026-12-07",
+      "time": "04:45 PM",
+      "period": "Evening",
       "available": true
     },
     {
-      "id": "SLOT-105-4",
-      "doctorId": "DR-105",
+      "id": "SLOT-104-5",
+      "doctorId": "DR-104",
       "date": "2026-12-07",
       "time": "05:00 PM",
       "period": "Evening",
       "available": true
     },
     {
-      "id": "SLOT-106-3",
-      "doctorId": "DR-106",
-      "date": "2026-12-05",
-      "time": "11:30 AM",
-      "period": "Morning",
+      "id": "SLOT-108-5",
+      "doctorId": "DR-108",
+      "date": "2026-12-07",
+      "time": "05:00 PM",
+      "period": "Evening",
       "available": true
     },
     {
-      "id": "SLOT-106-4",
-      "doctorId": "DR-106",
+      "id": "SLOT-101-5",
+      "doctorId": "DR-101",
+      "date": "2026-12-07",
+      "time": "05:15 PM",
+      "period": "Evening",
+      "available": true
+    },
+    {
+      "id": "SLOT-107-5",
+      "doctorId": "DR-107",
+      "date": "2026-12-07",
+      "time": "05:15 PM",
+      "period": "Evening",
+      "available": true
+    },
+    {
+      "id": "SLOT-102-5",
+      "doctorId": "DR-102",
       "date": "2026-12-07",
       "time": "05:30 PM",
       "period": "Evening",
       "available": true
     },
     {
-      "id": "SLOT-107-3",
-      "doctorId": "DR-107",
-      "date": "2026-12-05",
-      "time": "10:30 AM",
+      "id": "SLOT-101-6",
+      "doctorId": "DR-101",
+      "date": "2026-12-08",
+      "time": "09:30 AM",
       "period": "Morning",
       "available": true
     },
     {
-      "id": "SLOT-107-4",
-      "doctorId": "DR-107",
-      "date": "2026-12-07",
-      "time": "04:45 PM",
-      "period": "Evening",
+      "id": "SLOT-103-6",
+      "doctorId": "DR-103",
+      "date": "2026-12-08",
+      "time": "09:45 AM",
+      "period": "Morning",
       "available": true
     },
     {
-      "id": "SLOT-108-3",
+      "id": "SLOT-107-6",
+      "doctorId": "DR-107",
+      "date": "2026-12-08",
+      "time": "09:45 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-102-6",
+      "doctorId": "DR-102",
+      "date": "2026-12-08",
+      "time": "10:00 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-105-6",
+      "doctorId": "DR-105",
+      "date": "2026-12-08",
+      "time": "10:00 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-104-6",
+      "doctorId": "DR-104",
+      "date": "2026-12-08",
+      "time": "10:15 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-106-6",
+      "doctorId": "DR-106",
+      "date": "2026-12-08",
+      "time": "10:15 AM",
+      "period": "Morning",
+      "available": true
+    },
+    {
+      "id": "SLOT-108-6",
       "doctorId": "DR-108",
-      "date": "2026-12-05",
-      "time": "11:00 AM",
+      "date": "2026-12-08",
+      "time": "10:30 AM",
       "period": "Morning",
       "available": true
     },
     {
       "id": "SLOT-108-4",
       "doctorId": "DR-108",
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "time": "04:15 PM",
       "period": "Evening",
       "available": true
     },
     {
-      "id": "SLOT-101-1",
-      "doctorId": "DR-101",
-      "date": "2026-12-05",
-      "time": "09:30 AM",
-      "period": "Morning",
-      "available": true
-    },
-    {
-      "id": "SLOT-101-2",
-      "doctorId": "DR-101",
-      "date": "2026-12-05",
-      "time": "11:15 AM",
-      "period": "Morning",
-      "available": true
-    },
-    {
-      "id": "SLOT-101-3",
-      "doctorId": "DR-101",
-      "date": "2026-12-05",
+      "id": "SLOT-102-4",
+      "doctorId": "DR-102",
+      "date": "2026-12-08",
       "time": "04:30 PM",
       "period": "Evening",
       "available": true
     },
     {
-      "id": "SLOT-102-1",
-      "doctorId": "DR-102",
-      "date": "2026-12-05",
-      "time": "10:30 AM",
-      "period": "Morning",
-      "available": true
-    },
-    {
-      "id": "SLOT-102-2",
-      "doctorId": "DR-102",
-      "date": "2026-12-05",
-      "time": "05:00 PM",
-      "period": "Evening",
-      "available": true
-    },
-    {
-      "id": "SLOT-103-1",
-      "doctorId": "DR-103",
-      "date": "2026-12-05",
-      "time": "09:00 AM",
-      "period": "Morning",
-      "available": true
-    },
-    {
-      "id": "SLOT-103-2",
-      "doctorId": "DR-103",
-      "date": "2026-12-05",
-      "time": "05:00 PM",
-      "period": "Evening",
-      "available": true
-    },
-    {
-      "id": "SLOT-104-1",
+      "id": "SLOT-104-4",
       "doctorId": "DR-104",
-      "date": "2026-12-05",
-      "time": "11:00 AM",
-      "period": "Morning",
-      "available": true
-    },
-    {
-      "id": "SLOT-104-2",
-      "doctorId": "DR-104",
-      "date": "2026-12-05",
-      "time": "05:15 PM",
+      "date": "2026-12-08",
+      "time": "04:45 PM",
       "period": "Evening",
       "available": true
     },
     {
-      "id": "SLOT-105-1",
-      "doctorId": "DR-105",
-      "date": "2026-12-05",
-      "time": "10:15 AM",
-      "period": "Morning",
-      "available": true
-    },
-    {
-      "id": "SLOT-105-2",
-      "doctorId": "DR-105",
-      "date": "2026-12-05",
-      "time": "04:15 PM",
-      "period": "Evening",
-      "available": true
-    },
-    {
-      "id": "SLOT-106-1",
-      "doctorId": "DR-106",
-      "date": "2026-12-05",
-      "time": "10:00 AM",
-      "period": "Morning",
-      "available": true
-    },
-    {
-      "id": "SLOT-106-2",
-      "doctorId": "DR-106",
-      "date": "2026-12-05",
-      "time": "04:30 PM",
-      "period": "Evening",
-      "available": true
-    },
-    {
-      "id": "SLOT-107-1",
+      "id": "SLOT-107-4",
       "doctorId": "DR-107",
-      "date": "2026-12-05",
-      "time": "09:45 AM",
-      "period": "Morning",
+      "date": "2026-12-08",
+      "time": "04:45 PM",
+      "period": "Evening",
       "available": true
     },
     {
-      "id": "SLOT-107-2",
-      "doctorId": "DR-107",
-      "date": "2026-12-05",
+      "id": "SLOT-105-4",
+      "doctorId": "DR-105",
+      "date": "2026-12-08",
       "time": "05:00 PM",
       "period": "Evening",
       "available": true
     },
     {
-      "id": "SLOT-108-1",
-      "doctorId": "DR-108",
-      "date": "2026-12-05",
-      "time": "10:45 AM",
-      "period": "Morning",
+      "id": "SLOT-103-4",
+      "doctorId": "DR-103",
+      "date": "2026-12-08",
+      "time": "05:30 PM",
+      "period": "Evening",
       "available": true
     },
     {
-      "id": "SLOT-108-2",
-      "doctorId": "DR-108",
-      "date": "2026-12-05",
+      "id": "SLOT-106-4",
+      "doctorId": "DR-106",
+      "date": "2026-12-08",
       "time": "05:30 PM",
       "period": "Evening",
       "available": true
     }
   ],
-  "patients": [],
+  "patients": [
+    {
+      "id": "PAT-001",
+      "name": "Walk-in Patient",
+      "phone": "",
+      "preferredLanguage": "English",
+      "createdAt": "2026-12-06T09:37:55.090Z"
+    }
+  ],
   "appointments": [],
   "conversations": {
-    "homeMessages": [],
+    "homeMessages": [
+      {
+        "role": "user",
+        "text": "hi my name is Lahari I want to doctor appointment",
+        "language": "en",
+        "timestamp": "2026-12-06T14:13:03.690Z"
+      },
+      {
+        "role": "assistant",
+        "text": "Hello Lahari, I'm happy to help you book an appointment. Which speciality and city would you like to see?",
+        "language": "en",
+        "toolEvents": [],
+        "emergencyAlert": {
+          "triggered": false
+        },
+        "timestamp": "2026-12-06T14:13:05.334Z"
+      }
+    ],
     "homeLanguageCode": "en",
     "bookingSession": {
       "step": "hospital",
@@ -582,7 +719,7 @@
       "patientName": "",
       "languageCode": "en",
       "messages": [],
-      "updatedAt": "2026-12-05T07:16:58.755Z"
+      "updatedAt": ""
     }
   }
 }

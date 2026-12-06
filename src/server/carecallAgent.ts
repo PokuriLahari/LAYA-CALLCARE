@@ -1,7 +1,22 @@
-import type { LiveWebHospitalFallback, ToolEvent } from "../types/laya.ts";
+import type {
+  LiveHospitalItem,
+  LiveWebHospitalFallback,
+  ToolEvent,
+} from "../types/laya.ts";
 import { isUpcomingAppointment } from "../utils/bookingPersistence.ts";
+import {
+  formatIstDateReadable,
+  getIstDateOffset,
+  getIstNowParts,
+  parseRequestedDateAndPeriodIst,
+} from "../utils/istTime.ts";
 import { sanitizeSpeechText, splitTtsSegment } from "../utils/speechStream.ts";
-import { detectMedicalEmergency, HealthcareStore } from "./healthcareStore.ts";
+import {
+  DuplicateBookingError,
+  HealthcareStore,
+  SlotUnavailableError,
+  detectMedicalEmergency,
+} from "./healthcareStore.ts";
 import {
   createThinkTagStreamFilter,
   detectLocation,
@@ -9,6 +24,7 @@ import {
   extractConversationMemory,
   findMentionedDoctor,
   findMentionedHospital,
+  isGenericHospitalBrowseQuery,
   runLocalFreeTierCareCallTurn,
   stripThinkTags,
 } from "./localFreeTierAgent.ts";
@@ -256,33 +272,55 @@ export function toOpenAiTools(
   }));
 }
 
-function extractOlostepAnswerText(raw: string): string {
-  const trimmed = raw.trim();
+function stripWrappingQuotes(raw: string | undefined): string {
+  const trimmed = (raw || "").trim();
   if (!trimmed) return "";
-  if (trimmed.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-      for (const field of ["summary", "answer", "content", "text", "description"]) {
-        const val = parsed[field];
-        if (typeof val === "string" && val.trim()) {
-          return val.trim();
-        }
-      }
-      const parts = Object.entries(parsed)
-        .filter(([, v]) => typeof v === "string" && v.trim() && v !== "NOT_FOUND")
-        .map(([k, v]) => `${k}: ${String(v).trim()}`);
-      if (parts.length > 0) {
-        return parts.join(" · ");
-      }
-    } catch {
-      // keep raw string
-    }
-  }
+  return trimmed.replace(/^['"]|['"]$/g, "").trim();
+}
+
+export function resolveGroqApiKey(): string {
+  return (
+    stripWrappingQuotes(process.env.GROQ_API_KEY) ||
+    stripWrappingQuotes(process.env.GROQ_KEY)
+  );
+}
+
+export function resolveOlostepApiKey(): string {
+  return (
+    stripWrappingQuotes(process.env.OLOSTEP_API_KEY) ||
+    stripWrappingQuotes(process.env.OLOSTEP_KEY) ||
+    stripWrappingQuotes(process.env.OLOSTEP_SECRET) ||
+    stripWrappingQuotes(process.env.VITE_OLOSTEP_API_KEY)
+  );
+}
+
+const INVALID_FIELD_PATTERN =
+  /^(not[_\s-]*found|n\/a|none|unknown|unavailable|null|undefined|-+)$/i;
+
+function cleanOptionalWebString(val: unknown): string {
+  if (typeof val !== "string") return "";
+  const trimmed = val.trim();
+  if (!trimmed || INVALID_FIELD_PATTERN.test(trimmed)) return "";
   return trimmed;
 }
 
-function extractFirstSourceUrl(rawSources: unknown): string | null {
-  if (!Array.isArray(rawSources) || rawSources.length === 0) return null;
+function cleanOptionalWebPhone(val: unknown): string | undefined {
+  const s = cleanOptionalWebString(val);
+  if (!s) return undefined;
+  const digits = s.replace(/\D/g, "");
+  if (digits.length < 6 || /^0+$/.test(digits)) return undefined;
+  return s;
+}
+
+function normalizeHttpUrl(val: unknown): string | null {
+  const s = cleanOptionalWebString(val);
+  if (!s) return null;
+  return /^https?:\/\/\S+$/i.test(s) ? s : null;
+}
+
+function extractAllSourceUrls(rawSources: unknown): string[] {
+  if (!Array.isArray(rawSources) || rawSources.length === 0) return [];
+  const urls: string[] = [];
   for (const item of rawSources) {
     const candidate =
       typeof item === "string"
@@ -290,64 +328,348 @@ function extractFirstSourceUrl(rawSources: unknown): string | null {
         : item && typeof item === "object" && "url" in item
           ? String((item as { url?: unknown }).url ?? "").trim()
           : "";
-    if (/^https?:\/\/\S+$/i.test(candidate)) {
-      return candidate;
+    if (/^https?:\/\/\S+$/i.test(candidate) && !urls.includes(candidate)) {
+      urls.push(candidate);
     }
   }
-  return null;
+  return urls;
+}
+
+function parseJsonCandidate(raw: unknown): unknown {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "object") return raw;
+  if (typeof raw !== "string") return null;
+  let trimmed = raw.trim();
+  if (!trimmed) return null;
+  const fenceMatch = trimmed.match(/^```(?:json)?\s*([\s\S]*?)```$/i);
+  if (fenceMatch) {
+    trimmed = fenceMatch[1].trim();
+  }
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
+function extractStructuredLiveHospitals(
+  parsed: unknown,
+  fallbackCity: string,
+  sources: string[],
+): LiveHospitalItem[] {
+  if (!parsed || typeof parsed !== "object") return [];
+  const rawList: unknown[] = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray((parsed as Record<string, unknown>).hospitals)
+      ? ((parsed as Record<string, unknown>).hospitals as unknown[])
+      : Array.isArray((parsed as Record<string, unknown>).results)
+        ? ((parsed as Record<string, unknown>).results as unknown[])
+        : Array.isArray((parsed as Record<string, unknown>).items)
+          ? ((parsed as Record<string, unknown>).items as unknown[])
+          : [];
+
+  const items: LiveHospitalItem[] = [];
+  rawList.forEach((entry, idx) => {
+    if (!entry || typeof entry !== "object") return;
+    const rec = entry as Record<string, unknown>;
+    const name = cleanOptionalWebString(
+      rec.name ?? rec.hospital_name ?? rec.hospitalName ?? rec.title,
+    );
+    if (!name) return;
+
+    const city = cleanOptionalWebString(rec.city) || fallbackCity;
+    const area = cleanOptionalWebString(
+      rec.area ?? rec.locality ?? rec.address,
+    );
+    const address = cleanOptionalWebString(rec.address);
+    const distanceText = cleanOptionalWebString(
+      rec.distance ?? rec.distance_km ?? rec.distanceText,
+    );
+    const phone = cleanOptionalWebPhone(
+      rec.phone ?? rec.phone_number ?? rec.contact,
+    );
+    const rawSpecs = rec.specialities ?? rec.speciality ?? rec.specialty;
+    const specialities = Array.isArray(rawSpecs)
+      ? rawSpecs
+          .map((s) => cleanOptionalWebString(s))
+          .filter(Boolean)
+      : cleanOptionalWebString(rawSpecs)
+        ? cleanOptionalWebString(rawSpecs)
+            .split(/[,·;]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined;
+
+    const sourceUrl =
+      normalizeHttpUrl(rec.source_url ?? rec.sourceUrl ?? rec.url) ||
+      sources[idx] ||
+      sources[0] ||
+      null;
+
+    items.push({
+      id: `LIVE-HOSP-${idx + 1}`,
+      name,
+      city,
+      ...(area ? { area } : {}),
+      ...(address ? { address } : {}),
+      ...(specialities && specialities.length > 0 ? { specialities } : {}),
+      ...(distanceText ? { distanceText } : {}),
+      ...(phone ? { phone } : {}),
+      sourceUrl,
+      verified: false,
+      label: "Live web result",
+    });
+  });
+
+  return items.slice(0, 6);
+}
+
+function extractOlostepAnswerText(
+  raw: unknown,
+  liveHospitals: LiveHospitalItem[] = [],
+): string {
+  const parsed = parseJsonCandidate(raw);
+  if (typeof parsed === "string") {
+    return parsed.trim();
+  }
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const obj = parsed as Record<string, unknown>;
+    for (const field of ["summary", "answer", "content", "text", "description"]) {
+      const val = cleanOptionalWebString(obj[field]);
+      if (val) return val;
+    }
+    const flatParts = Object.entries(obj)
+      .map(([k, v]) => [k, cleanOptionalWebString(v)] as const)
+      .filter(([, v]) => Boolean(v))
+      .map(([k, v]) => `${k}: ${v}`);
+    if (flatParts.length > 0) {
+      return flatParts.join(" · ");
+    }
+  }
+  if (liveHospitals.length > 0) {
+    return liveHospitals
+      .map(
+        (h) =>
+          `${h.name}${h.area ? ` (${h.area})` : ""}${h.city ? `, ${h.city}` : ""}${h.distanceText ? ` — ${h.distanceText}` : ""}`,
+      )
+      .join("; ");
+  }
+  return "";
+}
+
+const OLOSTEP_TIMEOUT_MS = 45000;
+const OLOSTEP_CACHE_TTL_MS = 5 * 60 * 1000;
+
+interface OlostepCacheEntry {
+  expiresAt: number;
+  fetchRef: typeof fetch;
+  result: OlostepDiscoveryResult;
+}
+
+const olostepSuccessCache = new Map<string, OlostepCacheEntry>();
+const olostepInFlight = new Map<string, Promise<OlostepDiscoveryResult>>();
+
+export interface OlostepDiscoveryResult {
+  status: "ok" | "unconfigured" | "error";
+  liveWebResult: LiveWebHospitalFallback | null;
+  liveHospitals: LiveHospitalItem[];
+  diagnostic: string;
+}
+
+export async function queryOlostepDiscovery(
+  location: string,
+  speciality: string,
+): Promise<OlostepDiscoveryResult> {
+  const key = resolveOlostepApiKey();
+  if (!key) {
+    console.log(
+      `[CareCall] olostep unconfigured location="${location}" speciality="${speciality || "all"}"`,
+    );
+    return {
+      status: "unconfigured",
+      liveWebResult: null,
+      liveHospitals: [],
+      diagnostic: "unconfigured",
+    };
+  }
+
+  const cacheKey = `${location.trim().toLowerCase()}::${speciality.trim().toLowerCase()}`;
+  const currentFetch = globalThis.fetch;
+  const cached = olostepSuccessCache.get(cacheKey);
+  if (cached && cached.fetchRef === currentFetch && cached.expiresAt > Date.now()) {
+    console.log(
+      `[CareCall] olostep cache_hit location="${location}" speciality="${speciality || "all"}" hospitals=${cached.result.liveHospitals.length}`,
+    );
+    return cached.result;
+  }
+
+  const existingFlight = olostepInFlight.get(cacheKey);
+  if (!process.env.NODE_TEST_CONTEXT && existingFlight) {
+    return existingFlight;
+  }
+
+  const runPromise = (async (): Promise<OlostepDiscoveryResult> => {
+    const t0 = Date.now();
+    try {
+      console.log(
+        `[CareCall] olostep start location="${location}" speciality="${speciality || "all"}"`,
+      );
+      const response = await fetch("https://api.olostep.com/v1/answers", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${key}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          task: `Find 3 real ${speciality ? `${speciality} ` : ""}hospitals or medical clinics in or near ${location}, India. Return real hospital name, area/locality, city, specialities, distance if known, official phone ONLY if explicitly stated on an official source (otherwise empty), official source_url, and a brief 2-sentence summary. Never invent any hospital, slot time, or phone number.`,
+          json_format: {
+            summary: "",
+            hospitals: [
+              {
+                name: "",
+                area: "",
+                city: "",
+                specialities: "",
+                distance: "",
+                phone: "",
+                source_url: "",
+              },
+            ],
+          },
+        }),
+        signal: AbortSignal.timeout(OLOSTEP_TIMEOUT_MS),
+      });
+      const elapsed = Date.now() - t0;
+      if (!response.ok) {
+        const errSnippet = (await response.text().catch(() => "")).slice(0, 140);
+        console.error(
+          `[CareCall] olostep http_error status=${response.status} ms=${elapsed} detail=${errSnippet}`,
+        );
+        return {
+          status: "error",
+          liveWebResult: null,
+          liveHospitals: [],
+          diagnostic: `http_${response.status} (${elapsed}ms)`,
+        };
+      }
+
+    const data = (await response.json()) as {
+      content?: unknown;
+      answer?: unknown;
+      sources?: unknown;
+      result?: {
+        json_content?: unknown;
+        markdown_content?: unknown;
+        content?: unknown;
+        answer?: unknown;
+        sources?: unknown;
+      };
+    };
+    const sources = extractAllSourceUrls(
+      data.result?.sources ?? data.sources,
+    );
+    const candidates = [
+      data.result?.json_content,
+      data.result?.content,
+      data.result?.answer,
+      data.result?.markdown_content,
+      data.content,
+      data.answer,
+    ];
+
+    let liveHospitals: LiveHospitalItem[] = [];
+    let text = "";
+    for (const candidate of candidates) {
+      if (candidate === undefined || candidate === null || candidate === "") {
+        continue;
+      }
+      const parsed = parseJsonCandidate(candidate);
+      if (liveHospitals.length === 0) {
+        liveHospitals = extractStructuredLiveHospitals(parsed, location, sources);
+      }
+      if (!text) {
+        text = extractOlostepAnswerText(candidate, liveHospitals);
+      }
+      if (text && liveHospitals.length > 0) break;
+    }
+
+    if (!text && liveHospitals.length === 0) {
+      console.error(
+        `[CareCall] olostep empty_payload status=200 ms=${elapsed} sources=${sources.length}`,
+      );
+      return {
+        status: "error",
+        liveWebResult: null,
+        liveHospitals: [],
+        diagnostic: `empty_payload (${elapsed}ms)`,
+      };
+    }
+
+    const sourceUrl =
+      sources[0] ||
+      liveHospitals.find((h) => h.sourceUrl)?.sourceUrl ||
+      null;
+    const summaryText =
+      text ||
+      liveHospitals
+        .map((h) => `${h.name}${h.area ? ` (${h.area})` : ""}, ${h.city || location}`)
+        .join("; ");
+
+      console.log(
+        `[CareCall] olostep ok status=200 ms=${elapsed} hospitals=${liveHospitals.length} sourceUrl=${Boolean(sourceUrl)}`,
+      );
+
+      const okResult: OlostepDiscoveryResult = {
+        status: "ok",
+        liveHospitals,
+        diagnostic: `ok (${elapsed}ms, ${liveHospitals.length} hospitals)`,
+        liveWebResult: {
+          label: OLOSTEP_LIVE_WEB_LABEL,
+          text: summaryText,
+          sourceUrl,
+          ...(sources.length > 0 ? { sources } : {}),
+          verified: false,
+          ...(liveHospitals.length > 0 ? { hospitals: liveHospitals } : {}),
+        },
+      };
+      olostepSuccessCache.set(cacheKey, {
+        expiresAt: Date.now() + OLOSTEP_CACHE_TTL_MS,
+        fetchRef: currentFetch,
+        result: okResult,
+      });
+      return okResult;
+    } catch (err) {
+      const elapsed = Date.now() - t0;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error(`[CareCall] olostep exception ms=${elapsed} error=${errMsg}`);
+      return {
+        status: "error",
+        liveWebResult: null,
+        liveHospitals: [],
+        diagnostic: `exception (${elapsed}ms): ${errMsg.slice(0, 80)}`,
+      };
+    }
+  })();
+
+  if (!process.env.NODE_TEST_CONTEXT) {
+    olostepInFlight.set(cacheKey, runPromise);
+  }
+  try {
+    return await runPromise;
+  } finally {
+    olostepInFlight.delete(cacheKey);
+  }
 }
 
 export async function queryOlostepFallback(
   location: string,
   speciality: string,
 ): Promise<LiveWebHospitalFallback | null> {
-  const key = process.env.OLOSTEP_API_KEY?.trim();
-  if (!key) return null;
-  try {
-    const response = await fetch("https://api.olostep.com/v1/answers", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        task: `Find official hospital pages for ${speciality || "healthcare"} hospitals in ${location}, extracting hospital name, area, and speciality.`,
-      }),
-      signal: AbortSignal.timeout(3000),
-    });
-    if (!response.ok) return null;
-    const data = (await response.json()) as {
-      content?: string;
-      answer?: string;
-      sources?: unknown;
-      result?: {
-        json_content?: string;
-        content?: string;
-        answer?: string;
-        sources?: unknown;
-      };
-    };
-    const rawText =
-      data.result?.content ||
-      data.result?.answer ||
-      data.result?.json_content ||
-      data.content ||
-      data.answer ||
-      "";
-    const text = extractOlostepAnswerText(rawText);
-    if (!text) return null;
-    const sourceUrl = extractFirstSourceUrl(
-      data.result?.sources ?? data.sources,
-    );
-    return {
-      label: OLOSTEP_LIVE_WEB_LABEL,
-      text,
-      sourceUrl,
-      verified: false,
-    };
-  } catch {
-    return null;
-  }
+  const discovery = await queryOlostepDiscovery(location, speciality);
+  return discovery.liveWebResult;
 }
 
 interface ExecutedToolPayload {
@@ -386,10 +708,12 @@ export async function executeTool(
       const includePhone = Boolean(args.include_phone);
       const hospitals = store.findHospitals(location, speciality);
       const allDoctors = store.getState().doctors;
-      const liveWebResult =
-        hospitals.length === 0 && location
-          ? await queryOlostepFallback(location, speciality)
-          : null;
+      const shouldQueryLive = Boolean(location || (hospitals.length === 0 && speciality));
+      const discovery = shouldQueryLive
+        ? await queryOlostepDiscovery(location || "India", speciality)
+        : null;
+      const liveWebResult = discovery?.liveWebResult ?? null;
+      const liveHospitals = discovery?.liveHospitals ?? [];
 
       const modelHospitals = hospitals.map((h) => {
         const hospitalDoctors = allDoctors
@@ -411,21 +735,55 @@ export async function executeTool(
         hospitalsByCity[h.city].push(h);
       }
 
+      const specAlt =
+        hospitals.length === 0 && !liveWebResult && speciality
+          ? store.findHospitals("", speciality)
+          : [];
+      const nearbyAlternatives =
+        hospitals.length === 0 && !liveWebResult
+          ? (specAlt.length > 0 ? specAlt : store.findHospitals("", "")).map((h) => ({
+              name: h.name,
+              area: h.area,
+              city: h.city,
+              specialities: h.specialities,
+            }))
+          : undefined;
+
       const availableDirectoryCities =
         hospitals.length === 0 && !liveWebResult
           ? Array.from(new Set(store.getState().hospitals.map((h) => h.city)))
           : undefined;
 
+      const liveWebStatus =
+        discovery && !liveWebResult ? discovery.status : discovery?.status;
+
+      const webSource = liveWebResult
+        ? hospitals.length > 0
+          ? "verified_and_olostep_live"
+          : "olostep_live"
+        : hospitals.length === 0 && liveWebStatus
+          ? "olostep_unavailable"
+          : "verified_hospital_directory";
+
       return {
         uiResult: {
           hospitals,
-          webSource: liveWebResult ? "olostep_live" : "verified_hospital_directory",
+          webSource,
+          ...(liveHospitals.length > 0 ? { liveHospitals } : {}),
           ...(liveWebResult ? { liveWebResult } : {}),
+          ...(liveWebStatus ? { liveWebStatus } : {}),
+          ...(discovery?.diagnostic ? { olostepDiagnostic: discovery.diagnostic } : {}),
+          ...(nearbyAlternatives ? { nearbyAlternatives } : {}),
         },
         modelResult: {
           hospitals: modelHospitals,
-          ...(!location ? { hospitalsByCity, directoryCities: Object.keys(hospitalsByCity) } : {}),
+          ...(!location
+            ? { hospitalsByCity, directoryCities: Object.keys(hospitalsByCity) }
+            : {}),
+          liveHospitals,
           liveWebResult,
+          ...(liveWebStatus ? { liveWebStatus } : {}),
+          ...(nearbyAlternatives ? { nearbyAlternatives } : {}),
           ...(availableDirectoryCities ? { availableDirectoryCities } : {}),
         },
       };
@@ -433,9 +791,25 @@ export async function executeTool(
     case "get_available_slots": {
       const doctorId = String(args.doctor_id ?? "");
       const date = args.date ? String(args.date) : undefined;
+      const period =
+        args.period === "Morning" ||
+        args.period === "Afternoon" ||
+        args.period === "Evening"
+          ? args.period
+          : undefined;
+      const matching = store.getAvailableSlots(doctorId, date, period);
+      const fallbackAll =
+        matching.length === 0 ? store.getAvailableSlots(doctorId) : matching;
+      const unavailableSlots = store
+        .getDoctorSlots(doctorId, date)
+        .filter((s) => !s.available);
       const payload = {
         doctorId,
-        slots: store.getAvailableSlots(doctorId, date),
+        slots: fallbackAll,
+        requestedDate: date,
+        requestedPeriod: period,
+        exactWindowEmpty: matching.length === 0 && Boolean(date || period),
+        unavailableSlots,
       };
       return { uiResult: payload, modelResult: payload };
     }
@@ -448,14 +822,29 @@ export async function executeTool(
       return { uiResult: payload, modelResult: payload };
     }
     case "book_appointment": {
-      const payload = {
-        appointment: store.bookAppointment(
-          String(args.patient_id ?? ""),
-          String(args.doctor_id ?? ""),
-          String(args.slot_id ?? ""),
-        ),
-      };
-      return { uiResult: payload, modelResult: payload };
+      try {
+        const payload = {
+          appointment: store.bookAppointment(
+            String(args.patient_id ?? ""),
+            String(args.doctor_id ?? ""),
+            String(args.slot_id ?? ""),
+          ),
+        };
+        return { uiResult: payload, modelResult: payload };
+      } catch (err) {
+        if (err instanceof DuplicateBookingError || err instanceof SlotUnavailableError) {
+          const payload = {
+            error: err.message,
+            code: err.code,
+            ...(err instanceof DuplicateBookingError
+              ? { existingAppointment: err.existingAppointment }
+              : {}),
+            alternatives: err.alternatives,
+          };
+          return { uiResult: payload, modelResult: payload };
+        }
+        throw err;
+      }
     }
     case "cancel_appointment": {
       const payload = {
@@ -484,6 +873,7 @@ export interface RunCareCallTurnInput {
   languageCode: string;
   languageName: string;
   history: Array<{ role: "user" | "assistant"; text: string }>;
+  activeLocation?: string;
 }
 
 export interface RunCareCallTurnOutput {
@@ -737,10 +1127,20 @@ async function runGroqCareCallTurn(
 
   const memory = extractConversationMemory(store, msg, input.history);
   const wantsPhone = /phone|number|contact|call|నెంబర్|ఫోన్|ఫోను|नंबर|फोन/.test(lower);
-  const location = detectLocation(msg) || memory.location;
-  const speciality = detectSpeciality(msg) || memory.speciality;
-  const mentionedDoc = findMentionedDoctor(store, msg) || memory.doctor;
-  const mentionedHosp = findMentionedHospital(store, msg) || memory.hospital;
+  const explicitMsgLocation = detectLocation(msg);
+  const activeUiLocation = (input.activeLocation || "").trim();
+  const genericAllCities =
+    isGenericHospitalBrowseQuery(msg, store) && !activeUiLocation;
+  const location = genericAllCities
+    ? ""
+    : explicitMsgLocation || activeUiLocation || memory.location;
+  const speciality = detectSpeciality(msg) || (genericAllCities ? "" : memory.speciality);
+  const mentionedDoc = genericAllCities
+    ? undefined
+    : findMentionedDoctor(store, msg) || memory.doctor;
+  const mentionedHosp = genericAllCities
+    ? undefined
+    : findMentionedHospital(store, msg) || memory.hospital;
 
   const activeAppointments = store
     .getState()
@@ -790,19 +1190,29 @@ async function runGroqCareCallTurn(
     const doc =
       (slot && store.getState().doctors.find((d) => d.id === slot.doctorId)) ||
       mentionedDoc;
-    if (slot && doc && slot.available) {
+    if (slot && doc) {
       const wantsReschedule =
         /reschedule|మార్చ|बदल/.test(lower) ||
         /reschedule|మార్చ|बदल/.test(historyLower);
       if (wantsReschedule && aptMatch) {
-        const updated = store.rescheduleAppointment(aptMatch[0], slot.id);
-        const payload = { appointment: updated };
-        toolEvents.push({
-          name: "reschedule_appointment",
-          args: { appointment_id: aptMatch[0], new_slot_id: slot.id },
-          result: payload,
-        });
-        modelToolResults.push({ tool: "reschedule_appointment", result: payload });
+        try {
+          const updated = store.rescheduleAppointment(aptMatch[0], slot.id);
+          const payload = { appointment: updated };
+          toolEvents.push({
+            name: "reschedule_appointment",
+            args: { appointment_id: aptMatch[0], new_slot_id: slot.id },
+            result: payload,
+          });
+          modelToolResults.push({ tool: "reschedule_appointment", result: payload });
+        } catch (err) {
+          if (err instanceof SlotUnavailableError) {
+            const payload = { error: err.message, code: err.code, alternatives: err.alternatives };
+            toolEvents.push({ name: "reschedule_appointment", args: { appointment_id: aptMatch[0], new_slot_id: slot.id }, result: payload });
+            modelToolResults.push({ tool: "reschedule_appointment", result: payload });
+          } else {
+            throw err;
+          }
+        }
       } else {
         const statePatients = store.getState().patients;
         const patient =
@@ -817,14 +1227,35 @@ async function runGroqCareCallTurn(
             "",
             input.languageName || "English",
           );
-        const booked = store.bookAppointment(patient.id, doc.id, slot.id);
-        const payload = { appointment: booked };
-        toolEvents.push({
-          name: "book_appointment",
-          args: { patient_id: patient.id, doctor_id: doc.id, slot_id: slot.id },
-          result: payload,
-        });
-        modelToolResults.push({ tool: "book_appointment", result: payload });
+        try {
+          const booked = store.bookAppointment(patient.id, doc.id, slot.id);
+          const payload = { appointment: booked };
+          toolEvents.push({
+            name: "book_appointment",
+            args: { patient_id: patient.id, doctor_id: doc.id, slot_id: slot.id },
+            result: payload,
+          });
+          modelToolResults.push({ tool: "book_appointment", result: payload });
+        } catch (err) {
+          if (err instanceof DuplicateBookingError || err instanceof SlotUnavailableError) {
+            const payload = {
+              error: err.message,
+              code: err.code,
+              ...(err instanceof DuplicateBookingError
+                ? { existingAppointment: err.existingAppointment }
+                : {}),
+              alternatives: err.alternatives,
+            };
+            toolEvents.push({
+              name: "book_appointment",
+              args: { patient_id: patient.id, doctor_id: doc.id, slot_id: slot.id },
+              result: payload,
+            });
+            modelToolResults.push({ tool: "book_appointment", result: payload });
+          } else {
+            throw err;
+          }
+        }
       }
     }
   }
@@ -834,7 +1265,7 @@ async function runGroqCareCallTurn(
     location ||
     speciality ||
     mentionedHosp ||
-    /hospital|hospitals|clinic|ఆసుపత్రి|ఆసుపత్రులు|హాస్పిటల్|హాస్పిటళ్లు|अस्पताल|மருத்துவமனை|ಆಸ್ಪತ್ರೆ|ആശുപത്രി/.test(
+    /hospital|hospitals|clinic|specialist|specialists|ఆసుపత్రి|ఆసుపత్రులు|హాస్పిటల్|హాస్పిటళ్లు|अस्पताल|மருத்துவமனை|ಆಸ್ಪತ್ರೆ|ആശുപത്രി/.test(
       lower,
     ) ||
     wantsPhone
@@ -854,7 +1285,8 @@ async function runGroqCareCallTurn(
     modelToolResults.push({ tool: "find_hospitals", result: executed.modelResult });
   }
 
-  // 4. Doctor or slots lookup pre-resolution
+  // 4. Doctor or slots lookup pre-resolution (including IST date/period cues like "tomorrow morning")
+  const { date: reqDate, period: reqPeriod } = parseRequestedDateAndPeriodIst(msg);
   if (mentionedDoc || mentionedHosp) {
     const doc =
       mentionedDoc ||
@@ -862,21 +1294,43 @@ async function runGroqCareCallTurn(
       store.getState().doctors[0];
     const executed = await executeTool(store, "get_available_slots", {
       doctor_id: doc.id,
+      ...(reqDate ? { date: reqDate } : {}),
+      ...(reqPeriod ? { period: reqPeriod } : {}),
     });
     toolEvents.push({
       name: "get_available_slots",
-      args: { doctor_id: doc.id },
+      args: {
+        doctor_id: doc.id,
+        ...(reqDate ? { date: reqDate } : {}),
+        ...(reqPeriod ? { period: reqPeriod } : {}),
+      },
       result: executed.uiResult,
     });
     modelToolResults.push({ tool: "get_available_slots", result: executed.modelResult });
   } else if (speciality && /doctor|డాక్టర్|डॉक्टर|மருத்துவர்|వైద్య/.test(lower)) {
-    const executed = await executeTool(store, "search_doctors", { speciality });
-    toolEvents.push({
-      name: "search_doctors",
-      args: { speciality },
-      result: executed.uiResult,
-    });
-    modelToolResults.push({ tool: "search_doctors", result: executed.modelResult });
+    const docs = store.searchDoctors(speciality);
+    if (docs.length > 0) {
+      const executed = await executeTool(store, "search_doctors", { speciality });
+      toolEvents.push({
+        name: "search_doctors",
+        args: { speciality },
+        result: executed.uiResult,
+      });
+      modelToolResults.push({ tool: "search_doctors", result: executed.modelResult });
+      if (reqDate || reqPeriod) {
+        const slotExec = await executeTool(store, "get_available_slots", {
+          doctor_id: docs[0].id,
+          ...(reqDate ? { date: reqDate } : {}),
+          ...(reqPeriod ? { period: reqPeriod } : {}),
+        });
+        toolEvents.push({
+          name: "get_available_slots",
+          args: { doctor_id: docs[0].id, date: reqDate, period: reqPeriod },
+          result: slotExec.uiResult,
+        });
+        modelToolResults.push({ tool: "get_available_slots", result: slotExec.modelResult });
+      }
+    }
   }
 
   if (toolEvents.length > 0) {
@@ -890,6 +1344,9 @@ async function runGroqCareCallTurn(
   if (location) knownDetails.push(`Location: ${location}`);
   if (speciality) knownDetails.push(`Speciality: ${speciality}`);
   if (memory.patientName) knownDetails.push(`Patient name: ${memory.patientName}`);
+  if (genericAllCities) {
+    enrichedInstruction += `\n\nIMPORTANT ALL-CITIES RULE: The patient asked for hospitals without specifying a city, and no location filter is active. Summarize hospitals across ALL 5 cities (Hyderabad, Bengaluru, Chennai, Vijayawada, Delhi) from hospitalsByCity — NEVER default to Hyderabad alone.`;
+  }
   if (knownDetails.length > 0) {
     enrichedInstruction += `\n\nKnown Details Already Given in Conversation (DO NOT re-ask for any of these, especially never re-ask which hospital if one is already chosen):\n- ${knownDetails.join("\n- ")}`;
   }
@@ -949,6 +1406,9 @@ export async function runCareCallTurnStream(
   }
 
   const stateSnapshot = store.getState();
+  const istNow = getIstNowParts();
+  const tomorrowIso = getIstDateOffset(1);
+  const dayAfterIso = getIstDateOffset(2);
 
   const systemInstruction = `You are CareCall by Laya, a warm, calm healthcare appointment assistant for elderly patients in India.
 
@@ -958,13 +1418,14 @@ Strict Rules:
 3. Guided Follow-up (Ask ONE question per turn & NEVER re-ask known details):
    - Always check the conversation history first: if a hospital, doctor, location, speciality, time slot, or patient name was already chosen or mentioned, remember it and build directly on it—NEVER re-ask which hospital they want if one is already known.
    - When showing hospitals: if no specific city was named by the patient, summarize verified hospitals across ALL cities in the directory grouped by city (using hospitalsByCity/directoryCities — never default to Hyderabad alone); if a specific city was named, name matching hospitals and their area (without phone numbers unless asked). Then ask which city or hospital the patient would like to book at.
-   - When the patient has chosen a hospital or doctor: offer 2 or 3 open dates/times from the tool data and ask which time works best.
+   - When the patient has chosen a hospital or doctor: offer 2 or 3 open dates/times from the tool data (never offer past dates or clock times already elapsed today in IST) and ask which time works best.
    - Before calling book_appointment, cancel_appointment, or reschedule_appointment: briefly confirm doctor, hospital, date, time, and patient name, and ask "Should I confirm this appointment?" first.
-4. Real Data Only: Never invent doctors, hospitals, slots, or bookings. Always use the backend tools. If find_hospitals returns a liveWebResult (when the verified directory has zero matches), present it clearly as "Live web result — please confirm by phone before booking" with the returned summary and source URL, never as a verified directory entry, and never replace a verified directory phone number with an unverified result.
+   - If book_appointment returns DUPLICATE_BOOKING or SLOT_UNAVAILABLE, explain clearly in everyday words that the booking already exists or the slot is unavailable, and offer the returned alternatives instead of creating a duplicate.
+4. Real Data Only: Never invent doctors, hospitals, slots, or bookings. Always use the backend tools. If find_hospitals returns a liveWebResult (when the verified directory has zero matches), present it clearly as "Live web result — Olostep (please confirm by phone before booking)" with the returned summary and source URL, never as a verified directory entry, and never replace a verified directory phone number with an unverified result. If liveWebStatus is "unconfigured" or "error", clearly say "Live web search is not available right now" and offer the verified directory nearbyAlternatives instead.
 5. Safety: For emergencies (chest pain, breathing trouble, fainting, stroke), tell them to call 108 or 112 right away.
-6. Context (Today is 2026-12-04): Registered patients: ${JSON.stringify(stateSnapshot.patients.map((p) => ({ id: p.id, name: p.name, phone: p.phone, preferredLanguage: p.preferredLanguage })))}. Active upcoming appointments: ${JSON.stringify(stateSnapshot.appointments.filter((a) => isUpcomingAppointment(a)).map((a) => ({ id: a.id, patientName: a.patientName, doctorName: a.doctorName, date: a.date, time: a.time })))}.`;
+6. IST Context (India Standard Time, Asia/Kolkata): Today is ${formatIstDateReadable(istNow.isoDate)} (${istNow.isoDate}), current IST clock time ${istNow.timeLabel}. Tomorrow is ${tomorrowIso}. Day after tomorrow is ${dayAfterIso}. Registered patients: ${JSON.stringify(stateSnapshot.patients.map((p) => ({ id: p.id, name: p.name, phone: p.phone, preferredLanguage: p.preferredLanguage })))}. Active upcoming appointments: ${JSON.stringify(stateSnapshot.appointments.filter((a) => isUpcomingAppointment(a)).map((a) => ({ id: a.id, patientName: a.patientName, doctorName: a.doctorName, date: a.date, time: a.time })))}.`;
 
-  const groqKey = process.env.GROQ_API_KEY?.trim();
+  const groqKey = resolveGroqApiKey();
   if (groqKey) {
     let streamedDelta = false;
     try {
@@ -1012,7 +1473,7 @@ export async function transcribePatientAudio(
   mimeType: string,
   languageName: string,
 ): Promise<{ text: string; fallback?: string }> {
-  const groqKey = process.env.GROQ_API_KEY?.trim();
+  const groqKey = resolveGroqApiKey();
   if (!groqKey) {
     return { text: "", fallback: "browser_speech_recognition" };
   }

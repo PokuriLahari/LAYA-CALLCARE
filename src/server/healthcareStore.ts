@@ -13,8 +13,52 @@ import type {
 } from "../types/laya.ts";
 import {
   isUpcomingAppointment,
-  parseAppointmentTimestamp,
 } from "../utils/bookingPersistence.ts";
+import {
+  findDuplicateAppointment,
+  getNearestAlternativeSlots,
+} from "../utils/bookingRules.ts";
+import {
+  getIstDateOffset,
+  getIstNowParts,
+  isSlotInPastIst,
+  parseSlotTime24h,
+} from "../utils/istTime.ts";
+
+function compareSlotsChronological(a: SlotRecord, b: SlotRecord): number {
+  if (a.date !== b.date) return a.date.localeCompare(b.date);
+  const ta = parseSlotTime24h(a.time)?.totalMinutes ?? 0;
+  const tb = parseSlotTime24h(b.time)?.totalMinutes ?? 0;
+  return ta - tb;
+}
+
+export class DuplicateBookingError extends Error {
+  code = "DUPLICATE_BOOKING" as const;
+  existingAppointment: AppointmentRecord;
+  alternatives: SlotRecord[];
+
+  constructor(
+    message: string,
+    existingAppointment: AppointmentRecord,
+    alternatives: SlotRecord[],
+  ) {
+    super(message);
+    this.name = "DuplicateBookingError";
+    this.existingAppointment = existingAppointment;
+    this.alternatives = alternatives;
+  }
+}
+
+export class SlotUnavailableError extends Error {
+  code = "SLOT_UNAVAILABLE" as const;
+  alternatives: SlotRecord[];
+
+  constructor(message: string, alternatives: SlotRecord[]) {
+    super(message);
+    this.name = "SlotUnavailableError";
+    this.alternatives = alternatives;
+  }
+}
 
 const SEED_HOSPITALS: HospitalRecord[] = [
   {
@@ -216,9 +260,7 @@ const SEED_DOCTORS: DoctorRecord[] = [
 ];
 
 function isoDateOffset(daysFromToday: number): string {
-  const d = new Date();
-  d.setUTCDate(d.getUTCDate() + daysFromToday);
-  return d.toISOString().slice(0, 10);
+  return getIstDateOffset(daysFromToday);
 }
 
 function buildSeedSlots(): SlotRecord[] {
@@ -240,42 +282,56 @@ function buildSeedSlots(): SlotRecord[] {
     { id: "SLOT-102-2", doctorId: "DR-102", date: day0, time: "05:00 PM", period: "Evening", available: true },
     { id: "SLOT-102-3", doctorId: "DR-102", date: day1, time: "11:00 AM", period: "Morning", available: true },
     { id: "SLOT-102-4", doctorId: "DR-102", date: day2, time: "04:30 PM", period: "Evening", available: true },
+    { id: "SLOT-102-5", doctorId: "DR-102", date: day1, time: "05:30 PM", period: "Evening", available: true },
+    { id: "SLOT-102-6", doctorId: "DR-102", date: day2, time: "10:00 AM", period: "Morning", available: true },
 
     // DR-103 · Dr. Ananya Deshmukh (General Medicine, Hyderabad)
     { id: "SLOT-103-1", doctorId: "DR-103", date: day0, time: "09:00 AM", period: "Morning", available: true },
     { id: "SLOT-103-2", doctorId: "DR-103", date: day0, time: "05:00 PM", period: "Evening", available: true },
     { id: "SLOT-103-3", doctorId: "DR-103", date: day1, time: "10:30 AM", period: "Morning", available: true },
     { id: "SLOT-103-4", doctorId: "DR-103", date: day2, time: "05:30 PM", period: "Evening", available: true },
+    { id: "SLOT-103-5", doctorId: "DR-103", date: day1, time: "04:45 PM", period: "Evening", available: true },
+    { id: "SLOT-103-6", doctorId: "DR-103", date: day2, time: "09:45 AM", period: "Morning", available: true },
 
     // DR-104 · Dr. Rajeshwar Nair (Orthopedics, Bengaluru)
     { id: "SLOT-104-1", doctorId: "DR-104", date: day0, time: "11:00 AM", period: "Morning", available: true },
     { id: "SLOT-104-2", doctorId: "DR-104", date: day0, time: "05:15 PM", period: "Evening", available: true },
     { id: "SLOT-104-3", doctorId: "DR-104", date: day1, time: "09:45 AM", period: "Morning", available: true },
     { id: "SLOT-104-4", doctorId: "DR-104", date: day2, time: "04:45 PM", period: "Evening", available: true },
+    { id: "SLOT-104-5", doctorId: "DR-104", date: day1, time: "05:00 PM", period: "Evening", available: true },
+    { id: "SLOT-104-6", doctorId: "DR-104", date: day2, time: "10:15 AM", period: "Morning", available: true },
 
     // DR-105 · Dr. Meenakshi Iyer (Ophthalmology, Hyderabad)
     { id: "SLOT-105-1", doctorId: "DR-105", date: day0, time: "10:15 AM", period: "Morning", available: true },
     { id: "SLOT-105-2", doctorId: "DR-105", date: day0, time: "04:15 PM", period: "Evening", available: true },
     { id: "SLOT-105-3", doctorId: "DR-105", date: day1, time: "11:45 AM", period: "Morning", available: true },
     { id: "SLOT-105-4", doctorId: "DR-105", date: day2, time: "05:00 PM", period: "Evening", available: true },
+    { id: "SLOT-105-5", doctorId: "DR-105", date: day1, time: "04:30 PM", period: "Evening", available: true },
+    { id: "SLOT-105-6", doctorId: "DR-105", date: day2, time: "10:00 AM", period: "Morning", available: true },
 
     // DR-106 · Dr. Harishankar Sharma (Neurology, Delhi)
     { id: "SLOT-106-1", doctorId: "DR-106", date: day0, time: "10:00 AM", period: "Morning", available: true },
     { id: "SLOT-106-2", doctorId: "DR-106", date: day0, time: "04:30 PM", period: "Evening", available: true },
     { id: "SLOT-106-3", doctorId: "DR-106", date: day1, time: "11:30 AM", period: "Morning", available: true },
     { id: "SLOT-106-4", doctorId: "DR-106", date: day2, time: "05:30 PM", period: "Evening", available: true },
+    { id: "SLOT-106-5", doctorId: "DR-106", date: day1, time: "04:45 PM", period: "Evening", available: true },
+    { id: "SLOT-106-6", doctorId: "DR-106", date: day2, time: "10:15 AM", period: "Morning", available: true },
 
     // DR-107 · Dr. Lakshmi Narayana (Cardiology, Vijayawada)
     { id: "SLOT-107-1", doctorId: "DR-107", date: day0, time: "09:45 AM", period: "Morning", available: true },
     { id: "SLOT-107-2", doctorId: "DR-107", date: day0, time: "05:00 PM", period: "Evening", available: true },
     { id: "SLOT-107-3", doctorId: "DR-107", date: day1, time: "10:30 AM", period: "Morning", available: true },
     { id: "SLOT-107-4", doctorId: "DR-107", date: day2, time: "04:45 PM", period: "Evening", available: true },
+    { id: "SLOT-107-5", doctorId: "DR-107", date: day1, time: "05:15 PM", period: "Evening", available: true },
+    { id: "SLOT-107-6", doctorId: "DR-107", date: day2, time: "09:45 AM", period: "Morning", available: true },
 
     // DR-108 · Dr. Farhan Siddiqui (Pulmonology, Hyderabad)
     { id: "SLOT-108-1", doctorId: "DR-108", date: day0, time: "10:45 AM", period: "Morning", available: true },
     { id: "SLOT-108-2", doctorId: "DR-108", date: day0, time: "05:30 PM", period: "Evening", available: true },
     { id: "SLOT-108-3", doctorId: "DR-108", date: day1, time: "11:00 AM", period: "Morning", available: true },
     { id: "SLOT-108-4", doctorId: "DR-108", date: day2, time: "04:15 PM", period: "Evening", available: true },
+    { id: "SLOT-108-5", doctorId: "DR-108", date: day1, time: "05:00 PM", period: "Evening", available: true },
+    { id: "SLOT-108-6", doctorId: "DR-108", date: day2, time: "10:30 AM", period: "Morning", available: true },
   ];
 }
 
@@ -397,7 +453,7 @@ export class HealthcareStore {
           isUpcomingAppointment(appt, now),
         );
 
-        const todayIso = isoDateOffset(0);
+        const todayIso = getIstNowParts(now).isoDate;
         const rawSlots = parsed.slots?.length ? parsed.slots : seed.slots;
         const futureExisting = rawSlots.filter((slot) => slot.date >= todayIso);
         const hasOnlyStaleSlots = futureExisting.length < seed.slots.length;
@@ -406,12 +462,12 @@ export class HealthcareStore {
         const migratedSlots = [...futureExisting, ...missingSeedSlots];
 
         const bookedSlotIds = new Set(cleanAppointments.map((a) => a.slotId));
-        const finalSlots = (migratedSlots.length ? migratedSlots : seed.slots).map(
-          (slot) => ({
+        const finalSlots = (migratedSlots.length ? migratedSlots : seed.slots)
+          .map((slot) => ({
             ...slot,
             available: bookedSlotIds.has(slot.id) ? false : slot.available,
-          }),
-        );
+          }))
+          .sort(compareSlotsChronological);
 
         const defaultConv = createDefaultConversations();
         const rawPatients = Array.isArray(parsed.patients) ? parsed.patients : [];
@@ -594,23 +650,40 @@ export class HealthcareStore {
     });
   }
 
-  getAvailableSlots(doctorId: string, date?: string): SlotRecord[] {
+  getDoctorSlots(
+    doctorId: string,
+    date?: string,
+    referenceDate: Date = new Date(),
+  ): SlotRecord[] {
     const docId = doctorId.trim().toUpperCase();
+    const docLower = doctorId.trim().toLowerCase();
     const dateFilter = (date || "").trim();
-    const nowMs = Date.now();
-    return this.state.slots.filter((slot) => {
-      const idMatch =
-        slot.doctorId.toUpperCase() === docId ||
-        this.state.doctors.some(
-          (d) =>
-            d.id === slot.doctorId &&
-            d.name.toLowerCase().includes(doctorId.trim().toLowerCase()),
-        );
-      const dateMatch = !dateFilter || slot.date === dateFilter;
-      const todayStr = new Date().toISOString().slice(0, 10);
-      const isFuture = slot.date >= todayStr;
-      return idMatch && dateMatch && slot.available && isFuture;
-    });
+    return this.state.slots
+      .filter((slot) => {
+        const idMatch =
+          slot.doctorId.toUpperCase() === docId ||
+          this.state.doctors.some(
+            (d) =>
+              d.id === slot.doctorId &&
+              d.name.toLowerCase().includes(docLower),
+          );
+        const dateMatch = !dateFilter || slot.date === dateFilter;
+        const notPast = !isSlotInPastIst(slot.date, slot.time, referenceDate);
+        return idMatch && dateMatch && notPast;
+      })
+      .sort(compareSlotsChronological)
+      .map((s) => structuredClone(s));
+  }
+
+  getAvailableSlots(
+    doctorId: string,
+    date?: string,
+    period?: "Morning" | "Afternoon" | "Evening",
+    referenceDate: Date = new Date(),
+  ): SlotRecord[] {
+    return this.getDoctorSlots(doctorId, date, referenceDate).filter(
+      (slot) => slot.available && (!period || slot.period === period),
+    );
   }
 
   ensureBookingPatient(
@@ -716,8 +789,36 @@ export class HealthcareStore {
     if (!slot || slot.doctorId !== doctor.id) {
       throw new Error(`Slot ${slotId} does not belong to ${doctor.name}.`);
     }
-    if (!slot.available) {
-      throw new Error(`Slot ${slotId} (${slot.date} ${slot.time}) is already booked.`);
+
+    const duplicate = findDuplicateAppointment(this.state.appointments, {
+      patientName: patient.name,
+      doctorId: doctor.id,
+      date: slot.date,
+      time: slot.time,
+    });
+    if (duplicate) {
+      const alternatives = getNearestAlternativeSlots(
+        this.getDoctorSlots(doctor.id),
+        slot.date,
+        slot.time,
+      );
+      throw new DuplicateBookingError(
+        `You already have this appointment booked with ${doctor.name} on ${slot.date} at ${slot.time}.`,
+        structuredClone(duplicate),
+        alternatives,
+      );
+    }
+
+    if (!slot.available || isSlotInPastIst(slot.date, slot.time)) {
+      const alternatives = getNearestAlternativeSlots(
+        this.getDoctorSlots(doctor.id),
+        slot.date,
+        slot.time,
+      );
+      throw new SlotUnavailableError(
+        `Slot ${slotId} (${slot.date} ${slot.time}) is not available.`,
+        alternatives,
+      );
     }
 
     slot.available = false;
@@ -745,6 +846,70 @@ export class HealthcareStore {
     this.state.appointments.unshift(appointment);
     this.save();
     return structuredClone(appointment);
+  }
+
+  createLiveHospitalRequest(params: {
+    patientId: string;
+    hospitalName: string;
+    city?: string;
+    area?: string;
+    speciality?: string;
+    sourceUrl?: string | null;
+    phone?: string;
+  }): AppointmentRecord {
+    const patient = this.state.patients.find(
+      (p) => p.id === params.patientId.trim(),
+    );
+    if (!patient) {
+      throw new Error(
+        `Patient ${params.patientId} was not found. Please register the patient first.`,
+      );
+    }
+
+    const cleanHospital = params.hospitalName.trim();
+    if (!cleanHospital) {
+      throw new Error("Hospital name is required for an appointment request.");
+    }
+
+    const cleanCity = (params.city || "").trim();
+    const cleanArea = (params.area || "").trim();
+    const cleanSpeciality = (params.speciality || "").trim() || "General";
+    const cleanPhone = (params.phone || "").trim();
+    const cleanSourceUrl =
+      typeof params.sourceUrl === "string" && /^https?:\/\/\S+$/i.test(params.sourceUrl.trim())
+        ? params.sourceUrl.trim()
+        : null;
+
+    const maxAptNum = this.state.appointments.reduce((max, a) => {
+      const num = Number(a.id.replace(/\D/g, ""));
+      return Number.isFinite(num) ? Math.max(max, num) : max;
+    }, 1001);
+
+    const requestRecord: AppointmentRecord = {
+      id: `APT-REQ-${maxAptNum + 1}`,
+      patientId: patient.id,
+      patientName: patient.name,
+      patientPhone: patient.phone,
+      doctorId: "LIVE-REQUEST",
+      doctorName:
+        [cleanCity, cleanArea].filter(Boolean).join(" · ") || "Live web result",
+      speciality: cleanSpeciality,
+      hospitalName: cleanHospital,
+      slotId: "REQUEST-BY-PHONE",
+      date: "",
+      time: "To be confirmed by phone",
+      status: "request",
+      bookingType: "phone_confirmation_request",
+      sourceUrl: cleanSourceUrl,
+      ...(cleanCity ? { city: cleanCity } : {}),
+      ...(cleanPhone ? { hospitalPhone: cleanPhone } : {}),
+      note: "Request this appointment — we will confirm by phone; no slot is guaranteed",
+      createdAt: new Date().toISOString(),
+    };
+
+    this.state.appointments.unshift(requestRecord);
+    this.save();
+    return structuredClone(requestRecord);
   }
 
   cancelAppointment(appointmentId: string): AppointmentRecord {
@@ -788,6 +953,14 @@ export class HealthcareStore {
     if (appt.status === "cancelled") {
       throw new Error(`Cannot reschedule a cancelled appointment (${appointmentId}).`);
     }
+    if (
+      appt.bookingType === "phone_confirmation_request" ||
+      appt.status === "request"
+    ) {
+      throw new Error(
+        "Appointment requests are confirmed by phone and cannot be rescheduled online.",
+      );
+    }
 
     const newSlot = this.state.slots.find(
       (s) => s.id.toUpperCase() === newSlotId.trim().toUpperCase(),
@@ -795,8 +968,16 @@ export class HealthcareStore {
     if (!newSlot || newSlot.doctorId !== appt.doctorId) {
       throw new Error(`Slot ${newSlotId} is not valid for ${appt.doctorName}.`);
     }
-    if (!newSlot.available) {
-      throw new Error(`Slot ${newSlotId} is not available.`);
+    if (!newSlot.available || isSlotInPastIst(newSlot.date, newSlot.time)) {
+      const alternatives = getNearestAlternativeSlots(
+        this.getDoctorSlots(appt.doctorId),
+        newSlot.date,
+        newSlot.time,
+      );
+      throw new SlotUnavailableError(
+        `Slot ${newSlotId} is not available.`,
+        alternatives,
+      );
     }
 
     const oldSlot = this.state.slots.find((s) => s.id === appt.slotId);

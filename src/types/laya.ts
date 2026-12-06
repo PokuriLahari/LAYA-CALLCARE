@@ -78,15 +78,36 @@ export interface AppointmentRecord {
   slotId: string;
   date: string;
   time: string;
-  status: "confirmed" | "cancelled" | "rescheduled";
+  status: "confirmed" | "cancelled" | "rescheduled" | "request";
+  bookingType?: "verified_slot" | "phone_confirmation_request";
+  sourceUrl?: string | null;
+  city?: string;
+  hospitalPhone?: string;
+  note?: string;
   createdAt: string;
+}
+
+export interface LiveHospitalItem {
+  id: string;
+  name: string;
+  city: string;
+  area?: string;
+  address?: string;
+  specialities?: string[];
+  distanceText?: string;
+  phone?: string;
+  sourceUrl: string | null;
+  verified: false;
+  label: "Live web result";
 }
 
 export interface LiveWebHospitalFallback {
   label: "Live web result — please confirm by phone before booking";
   text: string;
   sourceUrl: string | null;
+  sources?: string[];
   verified: false;
+  hospitals?: LiveHospitalItem[];
 }
 
 export interface ToolEvent {

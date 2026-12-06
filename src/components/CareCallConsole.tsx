@@ -24,14 +24,22 @@ import {
   loadBookingSession,
   loadCachedDirectory,
   loadMirroredBookings,
+  loadPreferredWelcomeLanguage,
   markBookingCancelled,
   saveBookingSession,
   saveCachedDirectory,
   saveMirroredBookings,
+  savePreferredWelcomeLanguage,
 } from "../utils/bookingPersistence";
+import {
+  findDuplicateAppointment,
+  getNearestAlternativeSlots,
+} from "../utils/bookingRules";
+import { isSlotInPastIst } from "../utils/istTime";
 import {
   ELDERLY_LANGUAGE_OPTIONS,
   buildBookingReadbackSpeech,
+  buildLiveRequestReadbackSpeech,
   classifyApiFailure,
   detectConfirmationIntent,
   filterAndSortHospitals,
@@ -44,6 +52,12 @@ import {
   type ElderlyErrorKind,
   type ElderlyLangCode,
 } from "../utils/elderlyFlow";
+import {
+  normalizeHospitalSearchResponse,
+  resolveKnownLocationCenter,
+  type HospitalSearchApiResponse,
+  type SharedLocationState,
+} from "../utils/locationSearch";
 import { sanitizeSpeechText } from "../utils/speechStream";
 import { useSharedVoice } from "../utils/useSharedVoice";
 
@@ -54,6 +68,7 @@ import type {
   ChatTurn,
   DoctorRecord,
   HospitalRecord,
+  LiveHospitalItem,
   LiveWebHospitalFallback,
   SavedBookingSession,
   SlotRecord,
@@ -86,6 +101,17 @@ interface SpeechRecognitionInstance {
 }
 
 interface CareCallConsoleProps {
+  initialLangCode?: ElderlyLangCode;
+  locationState?: SharedLocationState;
+  onSelectCityChip?: (city: string) => void;
+  onSearchLocation?: (query: string) => Promise<void> | void;
+  onUseLocation?: () => void;
+  onClearLocation?: () => void;
+  onLocationToolEvents?: (toolEvents: ToolEvent[]) => void;
+  pendingLiveRequest?: LiveHospitalItem | null;
+  onClearPendingLiveRequest?: () => void;
+  pendingVerifiedHospitalId?: string | null;
+  onClearPendingVerifiedHospitalId?: () => void;
   onAppointmentChange?: () => void;
   onLanguageChange?: (code: ElderlyLangCode) => void;
   onBackToHome?: () => void;
@@ -99,14 +125,31 @@ function findSupportedLanguage(code: ElderlyLangCode): SupportedLanguage {
   );
 }
 
+function hasProvidedPatientName(name?: string): boolean {
+  const trimmed = (name || "").trim();
+  return Boolean(trimmed) && trimmed.toLowerCase() !== "walk-in patient";
+}
+
 export function CareCallConsole({
+  initialLangCode,
+  locationState,
+  onSelectCityChip,
+  onSearchLocation,
+  onUseLocation,
+  onClearLocation,
+  onLocationToolEvents,
+  pendingLiveRequest,
+  onClearPendingLiveRequest,
+  pendingVerifiedHospitalId,
+  onClearPendingVerifiedHospitalId,
   onAppointmentChange,
   onLanguageChange,
   onBackToHome,
 }: CareCallConsoleProps) {
   const [selectedLang, setSelectedLang] = useState<SupportedLanguage>(() => {
     const saved = loadBookingSession();
-    const code = saved?.languageCode;
+    const welcome = loadPreferredWelcomeLanguage();
+    const code = initialLangCode || welcome || saved?.languageCode;
     if (code === "te" || code === "hi" || code === "en") {
       return findSupportedLanguage(code);
     }
@@ -119,13 +162,22 @@ export function CareCallConsole({
   const [filteredHospitalIds, setFilteredHospitalIds] = useState<string[] | null>(
     null,
   );
+  const [liveHospitals, setLiveHospitals] = useState<LiveHospitalItem[]>([]);
   const [liveWebResults, setLiveWebResults] = useState<LiveWebHospitalFallback[]>(
     [],
   );
+  const [liveWebUnavailable, setLiveWebUnavailable] = useState(false);
+  const [duplicateConflict, setDuplicateConflict] = useState<{
+    existingAppointment?: AppointmentRecord;
+    alternatives: SlotRecord[];
+  } | null>(null);
   const [userLocation, setUserLocation] = useState<{ lat: number; lon: number; label: string } | null>(null);
-  const [manualLocationInput, setManualLocationInput] = useState("");
+  const [manualLocationInput, setManualLocationInput] = useState(
+    locationState?.query || "",
+  );
   const [selectedCityFilter, setSelectedCityFilter] = useState<string>("All");
-
+  const [selectedLiveRequest, setSelectedLiveRequest] =
+    useState<LiveHospitalItem | null>(null);
 
   const [selectedHospital, setSelectedHospital] = useState<HospitalRecord | null>(
     null,
@@ -223,6 +275,8 @@ export function CareCallConsole({
   selectedDateRef.current = selectedDate;
   const selectedSlotRef = useRef<SlotRecord | null>(selectedSlot);
   selectedSlotRef.current = selectedSlot;
+  const selectedLiveRequestRef = useRef<LiveHospitalItem | null>(selectedLiveRequest);
+  selectedLiveRequestRef.current = selectedLiveRequest;
   const patientNameRef = useRef<string>(patientName);
   patientNameRef.current = patientName;
   const messagesRef = useRef<ChatTurn[]>(messages);
@@ -362,9 +416,11 @@ export function CareCallConsole({
     if (!session) return;
 
     if (
-      session.languageCode === "te" ||
-      session.languageCode === "hi" ||
-      session.languageCode === "en"
+      !initialLangCode &&
+      !loadPreferredWelcomeLanguage() &&
+      (session.languageCode === "te" ||
+        session.languageCode === "hi" ||
+        session.languageCode === "en")
     ) {
       const restoredLang = findSupportedLanguage(session.languageCode);
       setSelectedLang(restoredLang);
@@ -400,25 +456,25 @@ export function CareCallConsole({
       null;
     if (!doc) return;
 
-    const available = state.slots.filter(
-      (s) => s.doctorId === doc.id && s.available,
+    const futureSlots = state.slots.filter(
+      (s) => s.doctorId === doc.id && !isSlotInPastIst(s.date, s.time),
     );
     setSelectedHospital(hosp);
     selectedHospitalRef.current = hosp;
     setSelectedDoctor(doc);
     selectedDoctorRef.current = doc;
-    setDoctorSlots(available);
-    doctorSlotsRef.current = available;
+    setDoctorSlots(futureSlots);
+    doctorSlotsRef.current = futureSlots;
 
     const restoredDate =
-      session.selectedDate && available.some((s) => s.date === session.selectedDate)
+      session.selectedDate && futureSlots.some((s) => s.date === session.selectedDate)
         ? session.selectedDate
-        : available[0]?.date || "";
+        : futureSlots.find((s) => s.available)?.date || futureSlots[0]?.date || "";
     setSelectedDate(restoredDate);
     selectedDateRef.current = restoredDate;
 
     const slot = session.selectedSlotId
-      ? available.find((s) => s.id === session.selectedSlotId) || null
+      ? futureSlots.find((s) => s.id === session.selectedSlotId && s.available) || null
       : null;
 
     if (session.step === "confirm" && slot) {
@@ -893,6 +949,7 @@ export function CareCallConsole({
     const lang = findSupportedLanguage(code);
     setSelectedLang(lang);
     selectedLangRef.current = lang;
+    savePreferredWelcomeLanguage(code);
     onLanguageChange?.(code);
     persistBookingSession({ languageCode: lang.code });
 
@@ -930,9 +987,11 @@ export function CareCallConsole({
     autoSpokenHint?: string,
   ): Promise<string> => {
     setErrorKind(null);
+    setDuplicateConflict(null);
     setOfflineSavedNotice(false);
     setEmergencyBanner(null);
     setLiveWebResults([]);
+    setLiveWebUnavailable(false);
     const state = dbStateRef.current;
     const doc =
       preferredDoctor ||
@@ -962,10 +1021,14 @@ export function CareCallConsole({
       return `${hospital.name}`;
     }
 
-    const applyAvailableSlots = (available: SlotRecord[]): string => {
-      setDoctorSlots(available);
-      doctorSlotsRef.current = available;
-      const firstDate = available.length > 0 ? available[0].date : "";
+    const applyDoctorSlots = (slotsList: SlotRecord[]): string => {
+      const futureSlots = slotsList.filter(
+        (s) => !isSlotInPastIst(s.date, s.time),
+      );
+      setDoctorSlots(futureSlots);
+      doctorSlotsRef.current = futureSlots;
+      const firstDate =
+        futureSlots.find((s) => s.available)?.date || futureSlots[0]?.date || "";
       setSelectedDate(firstDate);
       selectedDateRef.current = firstDate;
 
@@ -987,30 +1050,29 @@ export function CareCallConsole({
       return speakMsg;
     };
 
-    const cachedAvailable = (dbStateRef.current?.slots || []).filter(
-      (s) => s.doctorId === doc.id && s.available,
+    const cachedFuture = (dbStateRef.current?.slots || []).filter(
+      (s) => s.doctorId === doc.id && !isSlotInPastIst(s.date, s.time),
     );
     if (
       typeof navigator !== "undefined" &&
       !navigator.onLine &&
-      cachedAvailable.length > 0
+      cachedFuture.length > 0
     ) {
       setIsOffline(true);
-      return applyAvailableSlots(cachedAvailable);
+      return applyDoctorSlots(cachedFuture);
     }
 
     setLoadingSlots(true);
     try {
       const res = await fetch(
-        `/api/slots?doctorId=${encodeURIComponent(doc.id)}`,
+        `/api/slots?doctorId=${encodeURIComponent(doc.id)}&includeUnavailable=1`,
       );
       if (!res.ok) throw new Error("slots_fetch_failed");
       const data = (await res.json()) as { slots?: SlotRecord[] };
-      const available = (data.slots || []).filter((s) => s.available);
-      return applyAvailableSlots(available);
+      return applyDoctorSlots(data.slots || []);
     } catch (err) {
-      if (cachedAvailable.length > 0) {
-        const msg = applyAvailableSlots(cachedAvailable);
+      if (cachedFuture.length > 0) {
+        const msg = applyDoctorSlots(cachedFuture);
         if (isNetworkOrOfflineError(err)) {
           setIsOffline(true);
         }
@@ -1033,7 +1095,20 @@ export function CareCallConsole({
     const doc = doctorOverride || selectedDoctorRef.current;
     if (!hosp || !doc) return "";
 
+    if (!slot.available) {
+      const alts = getNearestAlternativeSlots(
+        doctorSlotsRef.current,
+        slot.date,
+        slot.time,
+        3,
+      );
+      setDuplicateConflict({ alternatives: alts });
+      showPlainError("slotTaken", true);
+      return "";
+    }
+
     setErrorKind(null);
+    setDuplicateConflict(null);
     setSelectedSlot(slot);
     selectedSlotRef.current = slot;
     setSelectedDate(slot.date);
@@ -1064,7 +1139,175 @@ export function CareCallConsole({
     return readback;
   };
 
+  const enterStep3WithLiveHospital = (item: LiveHospitalItem): string => {
+    setErrorKind(null);
+    setDuplicateConflict(null);
+    setOfflineSavedNotice(false);
+    setEmergencyBanner(null);
+    setSelectedHospital(null);
+    selectedHospitalRef.current = null;
+    setSelectedDoctor(null);
+    selectedDoctorRef.current = null;
+    setSelectedSlot(null);
+    selectedSlotRef.current = null;
+    setSelectedLiveRequest(item);
+    selectedLiveRequestRef.current = item;
+    setBookingStep("confirm");
+    bookingStepRef.current = "confirm";
+    setActiveTab("book");
+    setAssistantNote("");
+
+    const activeLang = selectedLangRef.current;
+    const readback = buildLiveRequestReadbackSpeech(
+      {
+        hospitalName: item.name,
+        city: item.city,
+      },
+      activeLang.code,
+    );
+    speakText(readback, activeLang, true);
+    return readback;
+  };
+
+  useEffect(() => {
+    if (locationState) {
+      setManualLocationInput(locationState.query || "");
+    }
+  }, [locationState?.query]);
+
+  useEffect(() => {
+    if (pendingLiveRequest) {
+      enterStep3WithLiveHospital(pendingLiveRequest);
+      onClearPendingLiveRequest?.();
+    }
+  }, [pendingLiveRequest]);
+
+  useEffect(() => {
+    if (pendingVerifiedHospitalId && dbState?.hospitals?.length) {
+      const target = dbState.hospitals.find(
+        (h) => h.id === pendingVerifiedHospitalId,
+      );
+      if (target) {
+        void enterStep2WithHospital(target);
+      }
+      onClearPendingVerifiedHospitalId?.();
+    }
+  }, [pendingVerifiedHospitalId, dbState?.hospitals]);
+
   const confirmCurrentBooking = async () => {
+    const liveReq = selectedLiveRequestRef.current;
+    if (liveReq && !isConfirming) {
+      setIsConfirming(true);
+      setErrorKind(null);
+      setDuplicateConflict(null);
+      setOfflineSavedNotice(false);
+      const typedPatientName =
+        patientNameRef.current.trim() || "Walk-in Patient";
+
+      const saveOfflineLiveRequest = () => {
+        const currentState = dbStateRef.current;
+        const localReq: AppointmentRecord = {
+          id: `APT-REQ-${Date.now()}`,
+          patientId: "PAT-LOCAL",
+          patientName: typedPatientName,
+          patientPhone: "",
+          doctorId: "LIVE-REQUEST",
+          doctorName:
+            [liveReq.city, liveReq.area].filter(Boolean).join(" · ") ||
+            "Live web result",
+          speciality: liveReq.specialities?.[0] || "General",
+          hospitalName: liveReq.name,
+          slotId: "REQUEST-BY-PHONE",
+          date: "",
+          time: "To be confirmed by phone",
+          status: "request",
+          bookingType: "phone_confirmation_request",
+          sourceUrl: liveReq.sourceUrl,
+          ...(liveReq.city ? { city: liveReq.city } : {}),
+          ...(liveReq.phone ? { hospitalPhone: liveReq.phone } : {}),
+          note: "Request this appointment — we will confirm by phone; no slot is guaranteed",
+          createdAt: new Date().toISOString(),
+        };
+        if (currentState) {
+          applyAndMirrorState({
+            ...currentState,
+            appointments: [localReq, ...currentState.appointments],
+          });
+        }
+        setConfirmedBooking(localReq);
+        setSelectedLiveRequest(null);
+        selectedLiveRequestRef.current = null;
+        setBookingStep("done");
+        bookingStepRef.current = "done";
+        setOfflineSavedNotice(true);
+        onAppointmentChange?.();
+        const activeLang = selectedLangRef.current;
+        speakText(
+          buildBookingConfirmationSpeech(localReq, activeLang.code),
+          activeLang,
+          true,
+        );
+      };
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setIsOffline(true);
+        saveOfflineLiveRequest();
+        setIsConfirming(false);
+        return;
+      }
+
+      try {
+        const res = await fetch("/api/appointments", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            patientName: typedPatientName,
+            preferredLanguage: selectedLangRef.current.name,
+            liveHospitalRequest: {
+              name: liveReq.name,
+              city: liveReq.city,
+              area: liveReq.area,
+              speciality: liveReq.specialities?.[0],
+              sourceUrl: liveReq.sourceUrl,
+              phone: liveReq.phone,
+            },
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          appointment?: AppointmentRecord;
+          state?: CareCallDatabaseState;
+        };
+        if (!res.ok || !data.appointment) {
+          throw new Error("live_request_save_failed");
+        }
+        if (data.state) {
+          applyAndMirrorState(data.state);
+        }
+        setConfirmedBooking(data.appointment);
+        setSelectedLiveRequest(null);
+        selectedLiveRequestRef.current = null;
+        setBookingStep("done");
+        bookingStepRef.current = "done";
+        onAppointmentChange?.();
+        const activeLang = selectedLangRef.current;
+        speakText(
+          buildBookingConfirmationSpeech(data.appointment, activeLang.code),
+          activeLang,
+          true,
+        );
+      } catch (err) {
+        if (isNetworkOrOfflineError(err)) {
+          setIsOffline(true);
+          saveOfflineLiveRequest();
+        } else {
+          showPlainError("bookingSaveFailed", true);
+        }
+      } finally {
+        setIsConfirming(false);
+      }
+      return;
+    }
+
     const hosp = selectedHospitalRef.current;
     const doc = selectedDoctorRef.current;
     const slot = selectedSlotRef.current;
@@ -1072,9 +1315,34 @@ export function CareCallConsole({
 
     setIsConfirming(true);
     setErrorKind(null);
+    setDuplicateConflict(null);
     setOfflineSavedNotice(false);
 
     const typedPatientName = patientNameRef.current.trim() || "Walk-in Patient";
+    const existingDuplicate = findDuplicateAppointment(
+      dbStateRef.current?.appointments || [],
+      {
+        patientName: typedPatientName,
+        doctorId: doc.id,
+        date: slot.date,
+        time: slot.time,
+      },
+    );
+    if (existingDuplicate) {
+      const alts = getNearestAlternativeSlots(
+        doctorSlotsRef.current,
+        slot.date,
+        slot.time,
+        3,
+      );
+      setDuplicateConflict({
+        existingAppointment: existingDuplicate,
+        alternatives: alts,
+      });
+      showPlainError("duplicateBooking", true);
+      setIsConfirming(false);
+      return;
+    }
 
     const saveOfflineLocalBooking = () => {
       const currentState = dbStateRef.current;
@@ -1124,6 +1392,7 @@ export function CareCallConsole({
     }
 
     let responseStatus: number | undefined;
+    let responseCode: string | undefined;
     try {
       const res = await fetch("/api/appointments", {
         method: "POST",
@@ -1139,8 +1408,26 @@ export function CareCallConsole({
       const data = (await res.json().catch(() => ({}))) as {
         appointment?: AppointmentRecord;
         state?: CareCallDatabaseState;
+        code?: string;
+        existingAppointment?: AppointmentRecord;
+        alternatives?: SlotRecord[];
       };
       if (!res.ok || !data.appointment) {
+        responseCode = data.code;
+        if (res.status === 409) {
+          const alts = Array.isArray(data.alternatives)
+            ? data.alternatives
+            : getNearestAlternativeSlots(
+                doctorSlotsRef.current,
+                slot.date,
+                slot.time,
+                3,
+              );
+          setDuplicateConflict({
+            existingAppointment: data.existingAppointment,
+            alternatives: alts,
+          });
+        }
         throw new Error("booking_save_failed");
       }
 
@@ -1170,7 +1457,9 @@ export function CareCallConsole({
             "bookingSaveFailed",
             typeof navigator !== "undefined" ? navigator.onLine : true,
             responseStatus,
+            responseCode,
           ),
+          responseStatus === 409,
         );
       }
     } finally {
@@ -1180,6 +1469,17 @@ export function CareCallConsole({
 
   const declineConfirmationAndGoBack = () => {
     stopAudioPlayback();
+    setDuplicateConflict(null);
+    if (selectedLiveRequestRef.current) {
+      setSelectedLiveRequest(null);
+      selectedLiveRequestRef.current = null;
+      setBookingStep("hospital");
+      bookingStepRef.current = "hospital";
+      persistBookingSession({ step: "hospital" });
+      const activeLang = selectedLangRef.current;
+      speakText(getElderlyCopy(activeLang.code).step1Heading, activeLang);
+      return;
+    }
     setBookingStep("slot");
     bookingStepRef.current = "slot";
     persistBookingSession({ step: "slot" });
@@ -1196,12 +1496,17 @@ export function CareCallConsole({
     selectedDoctorRef.current = null;
     setSelectedSlot(null);
     selectedSlotRef.current = null;
+    setSelectedLiveRequest(null);
+    selectedLiveRequestRef.current = null;
     setSelectedDate("");
     selectedDateRef.current = "";
     setConfirmedBooking(null);
+    setDuplicateConflict(null);
     setOfflineSavedNotice(false);
     setFilteredHospitalIds(null);
+    setLiveHospitals([]);
     setLiveWebResults([]);
+    setLiveWebUnavailable(false);
     setAssistantNote("");
     setErrorKind(null);
     setEmergencyBanner(null);
@@ -1233,12 +1538,17 @@ export function CareCallConsole({
         languageCode: activeLang.code,
         languageName: activeLang.name,
         history: buildApiHistory(messagesRef.current, 12),
+        activeLocation: locationState?.query || userLocation?.label || "",
       }),
     });
 
     if (!res.ok || !res.body) {
       const errData = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errData.error || "Unable to reach CareCall assistant.");
+      const apiErr = new Error(
+        errData.error || "Unable to reach CareCall assistant.",
+      ) as Error & { status?: number };
+      apiErr.status = res.status;
+      throw apiErr;
     }
 
     const reader = res.body.getReader();
@@ -1312,8 +1622,26 @@ export function CareCallConsole({
         const hosp = selectedHospitalRef.current;
         const doc = selectedDoctorRef.current;
         const slot = selectedSlotRef.current;
+        const liveReq = selectedLiveRequestRef.current;
         await confirmCurrentBooking();
-        if (hosp && doc && slot) {
+        if (liveReq) {
+          appendChatTurns(
+            textToSend,
+            buildBookingConfirmationSpeech(
+              {
+                hospitalName: liveReq.name,
+                doctorName: liveReq.city || "Live web result",
+                date: "",
+                time: "To be confirmed by phone",
+                patientName: patientNameRef.current.trim() || "Walk-in Patient",
+                status: "request",
+                bookingType: "phone_confirmation_request",
+              },
+              activeLang.code,
+            ),
+            activeLang.code,
+          );
+        } else if (hosp && doc && slot) {
           appendChatTurns(
             textToSend,
             buildBookingConfirmationSpeech(
@@ -1335,10 +1663,13 @@ export function CareCallConsole({
       if (intent === "no") {
         isSendingRef.current = false;
         setIsSending(false);
+        const wasLiveReq = Boolean(selectedLiveRequestRef.current);
         declineConfirmationAndGoBack();
         appendChatTurns(
           textToSend,
-          getElderlyCopy(activeLang.code).cancelledStep3Prompt,
+          wasLiveReq
+            ? getElderlyCopy(activeLang.code).step1Heading
+            : getElderlyCopy(activeLang.code).cancelledStep3Prompt,
           activeLang.code,
         );
         return;
@@ -1405,26 +1736,79 @@ export function CareCallConsole({
 
       // Inspect tool events from Groq brain
       const foundHospitals: HospitalRecord[] = [];
+      const foundLiveHospitals: LiveHospitalItem[] = [];
       const foundLiveWeb: LiveWebHospitalFallback[] = [];
+      let liveUnavailableFromBrain = false;
       let foundBooked: AppointmentRecord | null = null;
+      let bookingConflictPayload: {
+        code?: string;
+        existingAppointment?: AppointmentRecord;
+        alternatives?: SlotRecord[];
+      } | null = null;
+
+      onLocationToolEvents?.(result.toolEvents);
 
       for (const ev of result.toolEvents) {
         const res = ev.result as Record<string, unknown> | undefined;
         if (!res) continue;
         if (ev.name === "find_hospitals") {
+          if (typeof res.olostepDiagnostic === "string" && res.olostepDiagnostic) {
+            console.log(`[CareCall] olostep=${res.olostepDiagnostic}`);
+          }
           if (Array.isArray(res.hospitals)) {
             foundHospitals.push(...(res.hospitals as HospitalRecord[]));
+          }
+          if (Array.isArray(res.liveHospitals)) {
+            foundLiveHospitals.push(...(res.liveHospitals as LiveHospitalItem[]));
           }
           if (res.liveWebResult && typeof res.liveWebResult === "object") {
             foundLiveWeb.push(res.liveWebResult as LiveWebHospitalFallback);
           }
+          if (
+            res.liveWebStatus === "unconfigured" ||
+            res.liveWebStatus === "error"
+          ) {
+            liveUnavailableFromBrain = true;
+          }
         }
-        if (ev.name === "book_appointment" && res.appointment) {
-          foundBooked = res.appointment as AppointmentRecord;
+        if (ev.name === "book_appointment") {
+          if (res.appointment) {
+            foundBooked = res.appointment as AppointmentRecord;
+          } else if (
+            res.code === "DUPLICATE_BOOKING" ||
+            res.code === "SLOT_UNAVAILABLE"
+          ) {
+            bookingConflictPayload = {
+              code: String(res.code),
+              existingAppointment: res.existingAppointment as
+                | AppointmentRecord
+                | undefined,
+              alternatives: Array.isArray(res.alternatives)
+                ? (res.alternatives as SlotRecord[])
+                : [],
+            };
+          }
         }
       }
 
+      if (bookingConflictPayload) {
+        setDuplicateConflict({
+          existingAppointment: bookingConflictPayload.existingAppointment,
+          alternatives: bookingConflictPayload.alternatives || [],
+        });
+        showPlainError(
+          bookingConflictPayload.code === "DUPLICATE_BOOKING"
+            ? "duplicateBooking"
+            : "slotTaken",
+          false,
+        );
+        appendChatTurns(textToSend, result.reply, activeLang.code);
+        speakText(result.reply, activeLang);
+        return;
+      }
+
       if (foundBooked) {
+        setDuplicateConflict(null);
         setConfirmedBooking(foundBooked);
         setBookingStep("done");
         bookingStepRef.current = "done";
@@ -1440,7 +1824,9 @@ export function CareCallConsole({
       }
 
       if (foundLiveWeb.length > 0 && foundHospitals.length === 0) {
+        setLiveHospitals(foundLiveHospitals);
         setLiveWebResults(foundLiveWeb);
+        setLiveWebUnavailable(false);
         setFilteredHospitalIds(null);
         setAssistantNote("");
         const liveMsg = `${foundLiveWeb[0].label}. ${foundLiveWeb[0].text}`;
@@ -1449,7 +1835,14 @@ export function CareCallConsole({
         return;
       }
 
-      if (step === "hospital" && foundHospitals.length === 1) {
+      if (liveUnavailableFromBrain && foundHospitals.length === 0) {
+        setLiveHospitals([]);
+        setLiveWebResults([]);
+        setLiveWebUnavailable(true);
+        setFilteredHospitalIds(null);
+      }
+
+      if (step === "hospital" && foundHospitals.length === 1 && foundLiveHospitals.length === 0) {
         const spokenHint = await enterStep2WithHospital(foundHospitals[0]);
         appendChatTurns(
           textToSend,
@@ -1459,8 +1852,8 @@ export function CareCallConsole({
         return;
       }
 
-      if (step === "hospital" && foundHospitals.length > 1) {
-        if (foundHospitals.length >= currentHospitals.length) {
+      if (step === "hospital" && (foundHospitals.length >= 1 || foundLiveHospitals.length > 0 || foundLiveWeb.length > 0)) {
+        if (foundHospitals.length >= currentHospitals.length || foundHospitals.length === 0) {
           setFilteredHospitalIds(null);
           setSelectedCityFilter("All");
         } else {
@@ -1469,7 +1862,9 @@ export function CareCallConsole({
             setSelectedCityFilter("All");
           }
         }
-        setLiveWebResults([]);
+        setLiveHospitals(foundLiveHospitals);
+        setLiveWebResults(foundLiveWeb);
+        setLiveWebUnavailable(liveUnavailableFromBrain && foundLiveWeb.length === 0);
         setAssistantNote(result.reply);
         appendChatTurns(textToSend, result.reply, activeLang.code);
         speakText(result.reply, activeLang);
@@ -1492,7 +1887,16 @@ export function CareCallConsole({
         appendChatTurns(textToSend, spokenHint, activeLang.code);
         return;
       }
-      const kind = classifyApiFailure(err, "assistantFailed");
+      const status =
+        typeof err === "object" && err !== null && "status" in err
+          ? Number((err as { status?: number }).status)
+          : undefined;
+      const kind = classifyApiFailure(
+        err,
+        "assistantFailed",
+        typeof navigator !== "undefined" ? navigator.onLine : true,
+        status,
+      );
       if (kind === "noInternet") setIsOffline(true);
       showPlainError(kind, true);
     } finally {
@@ -1723,10 +2127,36 @@ export function CareCallConsole({
   const allHospitals = dbState?.hospitals || [];
   const allDoctors = dbState?.doctors || [];
   const availableCities = Array.from(new Set(allHospitals.map((h) => h.city)));
+  const effectiveCityFilter = locationState
+    ? locationState.cityFilter
+    : selectedCityFilter;
+  const effectiveFilteredIds = locationState
+    ? locationState.matchedHospitalIds
+    : filteredHospitalIds;
+  const effectiveUserLocation = locationState
+    ? locationState.userCoords
+      ? {
+          lat: locationState.userCoords.lat,
+          lon: locationState.userCoords.lon,
+          label: locationState.query || "Location",
+        }
+      : null
+    : userLocation;
+  const effectiveLiveHospitals = locationState
+    ? locationState.liveHospitals
+    : liveHospitals;
+  const effectiveLiveWebResults = locationState
+    ? locationState.liveWebResults
+    : liveWebResults;
+  const effectiveLiveUnavailable = locationState
+    ? locationState.liveStatus === "unconfigured" ||
+      locationState.liveStatus === "error"
+    : liveWebUnavailable;
+
   const visibleHospitals = filterAndSortHospitals(allHospitals, {
-    selectedCity: selectedCityFilter,
-    filteredIds: filteredHospitalIds,
-    userLocation,
+    selectedCity: effectiveCityFilter,
+    filteredIds: effectiveFilteredIds,
+    userLocation: effectiveUserLocation,
   });
 
   const activeAppointments = filterUpcomingAppointments(
@@ -1885,12 +2315,54 @@ export function CareCallConsole({
                 onClick={() => {
                   setPlainErrorText(null);
                   setErrorKind(null);
+                  setDuplicateConflict(null);
                 }}
                 className="rounded-xl border border-stone-400 bg-white px-4 py-1.5 text-base font-bold text-stone-800 hover:bg-stone-100 shrink-0"
               >
                 Dismiss
               </button>
             </div>
+            {duplicateConflict ? (
+              <div
+                data-testid="duplicate-conflict-details"
+                className="mt-4 rounded-xl border border-amber-300 bg-white p-4 space-y-3"
+              >
+                {duplicateConflict.existingAppointment ? (
+                  <p className="text-base font-semibold text-[#100d0b]">
+                    Existing booking: {duplicateConflict.existingAppointment.doctorName} ·{" "}
+                    {duplicateConflict.existingAppointment.hospitalName} ·{" "}
+                    {formatBookingDateHuman(duplicateConflict.existingAppointment.date)} at{" "}
+                    {duplicateConflict.existingAppointment.time}
+                    {hasProvidedPatientName(duplicateConflict.existingAppointment.patientName)
+                      ? ` (${duplicateConflict.existingAppointment.patientName.trim()})`
+                      : ""}
+                  </p>
+                ) : null}
+                {duplicateConflict.alternatives.length > 0 ? (
+                  <div className="space-y-2">
+                    <p className="text-sm font-bold uppercase tracking-wider text-[#0b5d4e]">
+                      Nearest open times:
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {duplicateConflict.alternatives.map((alt) => (
+                        <button
+                          key={alt.id}
+                          type="button"
+                          onClick={() => {
+                            setDuplicateConflict(null);
+                            setErrorKind(null);
+                            enterStep3WithSlot(alt);
+                          }}
+                          className="rounded-xl border-2 border-[#0b5d4e] bg-teal-50 px-4 py-2 text-base font-bold text-[#0b5d4e] hover:bg-[#0b5d4e] hover:text-white tabular-nums"
+                        >
+                          {formatBookingDateHuman(alt.date)} · {alt.time}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         ) : isOffline ? (
           <div
@@ -1931,6 +2403,9 @@ export function CareCallConsole({
               <div className="space-y-5">
                 {activeAppointments.map((appt) => {
                   const isRescheduling = rescheduleTargetId === appt.id;
+                  const isPhoneRequest =
+                    appt.bookingType === "phone_confirmation_request" ||
+                    appt.status === "request";
                   const uniqueReschedDates = Array.from(
                     new Set(rescheduleSlots.map((s) => s.date)),
                   );
@@ -1946,25 +2421,56 @@ export function CareCallConsole({
                     >
                       <div className="grid gap-4 sm:grid-cols-2">
                         <div>
-                          <p className="text-lg font-semibold text-stone-700">
-                            {copy.hospitalLabel}
-                          </p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-lg font-semibold text-stone-700">
+                              {copy.hospitalLabel}
+                            </p>
+                            {isPhoneRequest ? (
+                              <span className="rounded-full bg-amber-100 px-3 py-0.5 text-sm font-bold text-amber-900">
+                                Request · Confirm by phone
+                              </span>
+                            ) : null}
+                          </div>
                           <p className="text-2xl font-bold text-[#100d0b]">
                             {appt.hospitalName}
                           </p>
                           <p className="mt-2 text-xl font-bold text-[#0b5d4e]">
                             {appt.doctorName}
                           </p>
+                          {appt.hospitalPhone ? (
+                            <p className="mt-1 text-base font-semibold text-amber-900">
+                              Phone (unverified): {appt.hospitalPhone}
+                            </p>
+                          ) : null}
+                          {appt.sourceUrl ? (
+                            <a
+                              href={appt.sourceUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="mt-1 inline-block text-sm font-bold text-[#0b5d4e] underline break-all"
+                            >
+                              Source: {appt.sourceUrl}
+                            </a>
+                          ) : null}
+                          {hasProvidedPatientName(appt.patientName) ? (
+                            <p className="mt-1 text-base font-semibold text-stone-700">
+                              {copy.patientLabel}: {appt.patientName.trim()}
+                            </p>
+                          ) : null}
                         </div>
                         <div className="tabular-nums">
                           <p className="text-lg font-semibold text-stone-700">
                             {copy.dateLabel} & {copy.timeLabel}
                           </p>
                           <p className="text-2xl font-bold text-[#100d0b]">
-                            {formatBookingDateHuman(appt.date)}
+                            {isPhoneRequest || !appt.date
+                              ? "Confirm by phone"
+                              : formatBookingDateHuman(appt.date)}
                           </p>
                           <p className="text-2xl font-bold text-[#0b5d4e]">
-                            {appt.time}
+                            {isPhoneRequest
+                              ? "No slot is guaranteed"
+                              : appt.time}
                           </p>
                         </div>
                       </div>
@@ -2077,13 +2583,15 @@ export function CareCallConsole({
                       ) : null}
 
                       <div className="mt-5 flex flex-wrap items-center gap-3 border-t-2 border-stone-200 pt-4">
-                        <button
-                          type="button"
-                          onClick={() => openReschedulePicker(appt)}
-                          className="min-h-[56px] rounded-xl border-2 border-[#100d0b] bg-white px-5 py-3 text-lg font-bold text-[#100d0b] hover:bg-stone-100"
-                        >
-                          {copy.changeTimeBtn}
-                        </button>
+                        {!isPhoneRequest ? (
+                          <button
+                            type="button"
+                            onClick={() => openReschedulePicker(appt)}
+                            className="min-h-[56px] rounded-xl border-2 border-[#100d0b] bg-white px-5 py-3 text-lg font-bold text-[#100d0b] hover:bg-stone-100"
+                          >
+                            {copy.changeTimeBtn}
+                          </button>
+                        ) : null}
 
                         {confirmCancelId === appt.id ? (
                           <div className="flex flex-wrap items-center gap-3">
@@ -2130,11 +2638,21 @@ export function CareCallConsole({
             <div className="flex items-center gap-3 text-[#0b5d4e]">
               <CheckCircle2 size={36} className="shrink-0" />
               <h2 className="text-2xl font-bold text-[#100d0b] sm:text-3xl">
-                {confirmedBooking.status === "rescheduled"
-                  ? copy.rescheduledTitle
-                  : copy.confirmedTitle}
+                {confirmedBooking.bookingType === "phone_confirmation_request" ||
+                confirmedBooking.status === "request"
+                  ? "Appointment Request Saved"
+                  : confirmedBooking.status === "rescheduled"
+                    ? copy.rescheduledTitle
+                    : copy.confirmedTitle}
               </h2>
             </div>
+
+            {confirmedBooking.bookingType === "phone_confirmation_request" ||
+            confirmedBooking.status === "request" ? (
+              <p className="mt-3 rounded-xl border border-amber-400 bg-amber-50 px-4 py-3 text-lg font-semibold text-amber-950">
+                Request this appointment — we will confirm by phone; no slot is guaranteed.
+              </p>
+            ) : null}
 
             <div className="mt-6 grid gap-4 sm:grid-cols-2">
               <div className="rounded-2xl border-2 border-[#0b5d4e]/30 bg-white p-5">
@@ -2144,21 +2662,43 @@ export function CareCallConsole({
                 <p className="mt-1 text-2xl font-bold text-[#100d0b]">
                   {confirmedBooking.hospitalName}
                 </p>
+                {confirmedBooking.sourceUrl ? (
+                  <a
+                    href={confirmedBooking.sourceUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-2 inline-block text-sm font-bold text-[#0b5d4e] underline break-all"
+                  >
+                    Source: {confirmedBooking.sourceUrl}
+                  </a>
+                ) : null}
               </div>
               <div className="rounded-2xl border-2 border-[#0b5d4e]/30 bg-white p-5">
                 <p className="text-lg font-semibold text-stone-700">
-                  {copy.doctorLabel}
+                  {confirmedBooking.bookingType === "phone_confirmation_request" ||
+                  confirmedBooking.status === "request"
+                    ? "Location & Source"
+                    : copy.doctorLabel}
                 </p>
                 <p className="mt-1 text-2xl font-bold text-[#100d0b]">
                   {confirmedBooking.doctorName}
                 </p>
+                {confirmedBooking.hospitalPhone ? (
+                  <p className="mt-1 text-base font-semibold text-amber-900">
+                    Phone (unverified): {confirmedBooking.hospitalPhone}
+                  </p>
+                ) : null}
               </div>
               <div className="rounded-2xl border-2 border-[#0b5d4e]/30 bg-white p-5">
                 <p className="text-lg font-semibold text-stone-700">
                   {copy.dateLabel}
                 </p>
                 <p className="mt-1 text-2xl font-bold text-[#100d0b] tabular-nums">
-                  {formatBookingDateHuman(confirmedBooking.date)}
+                  {confirmedBooking.bookingType === "phone_confirmation_request" ||
+                  confirmedBooking.status === "request" ||
+                  !confirmedBooking.date
+                    ? "Confirm by phone"
+                    : formatBookingDateHuman(confirmedBooking.date)}
                 </p>
               </div>
               <div className="rounded-2xl border-2 border-[#0b5d4e]/30 bg-white p-5">
@@ -2169,6 +2709,19 @@ export function CareCallConsole({
                   {confirmedBooking.time}
                 </p>
               </div>
+              {hasProvidedPatientName(confirmedBooking.patientName) ? (
+                <div
+                  data-testid="confirmation-patient-name"
+                  className="rounded-2xl border-2 border-[#0b5d4e]/30 bg-white p-5 sm:col-span-2"
+                >
+                  <p className="text-lg font-semibold text-stone-700">
+                    {copy.patientLabel}
+                  </p>
+                  <p className="mt-1 text-2xl font-bold text-[#100d0b]">
+                    {confirmedBooking.patientName.trim()}
+                  </p>
+                </div>
+              ) : null}
             </div>
 
             <div className="mt-8 flex flex-wrap gap-4">
@@ -2377,12 +2930,23 @@ export function CareCallConsole({
                     </h2>
                     <p className="mt-1 text-lg text-stone-700">{copy.step1Hint}</p>
                   </div>
-                  {(filteredHospitalIds || selectedCityFilter !== "All") ? (
+                  {(effectiveFilteredIds ||
+                  effectiveCityFilter !== "All" ||
+                  Boolean(locationState?.query)) ? (
                     <button
                       type="button"
                       onClick={() => {
-                        setFilteredHospitalIds(null);
-                        setSelectedCityFilter("All");
+                        if (onClearLocation) {
+                          onClearLocation();
+                        } else {
+                          setFilteredHospitalIds(null);
+                          setSelectedCityFilter("All");
+                          setUserLocation(null);
+                          setManualLocationInput("");
+                          setLiveHospitals([]);
+                          setLiveWebResults([]);
+                          setLiveWebUnavailable(false);
+                        }
                       }}
                       className="min-h-[52px] rounded-xl border-2 border-[#100d0b] bg-white px-5 py-2 text-lg font-bold text-[#100d0b] hover:bg-stone-100"
                     >
@@ -2401,10 +2965,20 @@ export function CareCallConsole({
                   >
                     <button
                       type="button"
-                      aria-pressed={selectedCityFilter === "All"}
-                      onClick={() => setSelectedCityFilter("All")}
+                      aria-pressed={effectiveCityFilter === "All"}
+                      onClick={() => {
+                        if (onSelectCityChip) {
+                          onSelectCityChip("All");
+                        } else {
+                          setSelectedCityFilter("All");
+                          setFilteredHospitalIds(null);
+                          setLiveHospitals([]);
+                          setLiveWebResults([]);
+                          setLiveWebUnavailable(false);
+                        }
+                      }}
                       className={`min-h-[44px] rounded-full border-2 px-4 py-1.5 text-base font-bold transition-colors ${
-                        selectedCityFilter === "All"
+                        effectiveCityFilter === "All"
                           ? "border-[#0b5d4e] bg-[#0b5d4e] text-white"
                           : "border-stone-300 bg-white text-[#100d0b] hover:border-[#0b5d4e]"
                       }`}
@@ -2413,13 +2987,19 @@ export function CareCallConsole({
                     </button>
                     {availableCities.map((city) => {
                       const count = allHospitals.filter((h) => h.city === city).length;
-                      const active = selectedCityFilter === city;
+                      const active = effectiveCityFilter === city;
                       return (
                         <button
                           key={city}
                           type="button"
                           aria-pressed={active}
-                          onClick={() => setSelectedCityFilter(city)}
+                          onClick={() => {
+                            if (onSelectCityChip) {
+                              onSelectCityChip(city);
+                            } else {
+                              setSelectedCityFilter(city);
+                            }
+                          }}
                           className={`min-h-[44px] rounded-full border-2 px-4 py-1.5 text-base font-bold transition-colors ${
                             active
                               ? "border-[#0b5d4e] bg-[#0b5d4e] text-white"
@@ -2441,19 +3021,26 @@ export function CareCallConsole({
                         Find hospitals near you
                       </p>
                       <p className="mt-1 text-base text-stone-700">
-                        Share your location to sort hospitals by distance, or pick any city across India.
+                        Share your location or enter any city across India to view verified hospitals and live web results.
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {userLocation ? (
+                      {(effectiveUserLocation || locationState?.query || effectiveCityFilter !== "All") ? (
                         <button
                           type="button"
                           onClick={() => {
-                            setUserLocation(null);
-                            setManualLocationInput("");
-                            setFilteredHospitalIds(null);
-                            setLiveWebResults([]);
-                            setAssistantNote("Showing verified hospitals across all cities.");
+                            if (onClearLocation) {
+                              onClearLocation();
+                            } else {
+                              setUserLocation(null);
+                              setManualLocationInput("");
+                              setFilteredHospitalIds(null);
+                              setSelectedCityFilter("All");
+                              setLiveHospitals([]);
+                              setLiveWebResults([]);
+                              setLiveWebUnavailable(false);
+                              setAssistantNote("Showing verified hospitals across all cities.");
+                            }
                           }}
                           className="min-h-[48px] rounded-xl border-2 border-stone-400 bg-white px-4 py-2 text-base font-bold text-[#100d0b] hover:bg-stone-100"
                         >
@@ -2463,18 +3050,40 @@ export function CareCallConsole({
                       <button
                         type="button"
                         onClick={() => {
+                          if (onUseLocation) {
+                            onUseLocation();
+                            return;
+                          }
                           if (!navigator.geolocation) {
                             setAssistantNote("Location is not supported by your browser. Showing hospitals across all cities.");
                             return;
                           }
                           setAssistantNote("Detecting your location...");
                           navigator.geolocation.getCurrentPosition(
-                            (pos) => {
+                            async (pos) => {
                               const lat = pos.coords.latitude;
                               const lon = pos.coords.longitude;
-                              setUserLocation({ lat, lon, label: "Current Location" });
-                              setLiveWebResults([]);
-                              setAssistantNote("Location shared successfully. Hospitals sorted by distance.");
+                              try {
+                                const res = await fetch(`/api/hospitals?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`);
+                                if (res.ok) {
+                                  const data = (await res.json()) as HospitalSearchApiResponse;
+                                  const next = normalizeHospitalSearchResponse(
+                                    data,
+                                    data.resolvedLocation || "Current Location",
+                                    resolveKnownLocationCenter(data.resolvedLocation || ""),
+                                    { lat, lon },
+                                    getPlainLanguageError("liveSearchUnavailable", selectedLangRef.current.code),
+                                  );
+                                  setUserLocation({ lat, lon, label: next.query || "Current Location" });
+                                  setLiveHospitals(next.liveHospitals);
+                                  setLiveWebResults(next.liveWebResults);
+                                  setLiveWebUnavailable(next.liveStatus === "unconfigured" || next.liveStatus === "error");
+                                  setAssistantNote(next.statusNote);
+                                }
+                              } catch {
+                                setUserLocation({ lat, lon, label: "Current Location" });
+                                setAssistantNote("Location shared successfully. Hospitals sorted by distance.");
+                              }
                             },
                             (err) => {
                               console.warn("Geolocation error:", err);
@@ -2498,151 +3107,202 @@ export function CareCallConsole({
                         e.preventDefault();
                         const query = manualLocationInput.trim();
                         if (!query) return;
+                        if (onSearchLocation) {
+                          await onSearchLocation(query);
+                          return;
+                        }
                         setAssistantNote(`Searching hospitals near ${query}...`);
-                        const lower = query.toLowerCase();
-                        const knownCenters: Array<{ pattern: RegExp; lat: number; lon: number; city?: string }> = [
-                          { pattern: /bengaluru|bangalore|old airport|indiranagar/i, lat: 12.9716, lon: 77.5946, city: "Bengaluru" },
-                          { pattern: /chennai|manapakkam|guindy|adyar/i, lat: 13.0827, lon: 80.2707, city: "Chennai" },
-                          { pattern: /vijayawada|mg road/i, lat: 16.5062, lon: 80.648, city: "Vijayawada" },
-                          { pattern: /delhi|saket|new delhi/i, lat: 28.6139, lon: 77.209, city: "Delhi" },
-                          { pattern: /hyderabad|banjara|jubilee|somajiguda/i, lat: 17.415, lon: 78.435, city: "Hyderabad" },
-                          { pattern: /mumbai/i, lat: 19.076, lon: 72.8777 },
-                          { pattern: /pune/i, lat: 18.5204, lon: 73.8567 },
-                          { pattern: /kolkata/i, lat: 22.5726, lon: 88.3639 },
-                          { pattern: /kochi/i, lat: 9.9312, lon: 76.2673 },
-                        ];
-                        const matched = knownCenters.find((c) => c.pattern.test(lower));
+                        const matched = resolveKnownLocationCenter(query);
                         if (matched) {
                           setUserLocation({ lat: matched.lat, lon: matched.lon, label: query });
-                          if (matched.city) {
-                            setSelectedCityFilter(matched.city);
-                          } else {
-                            setSelectedCityFilter("All");
-                          }
-                          setAssistantNote(`Showing hospitals near ${query} (approximate distance from ${query}).`);
+                          setSelectedCityFilter(matched.city || "All");
                         } else {
                           setUserLocation(null);
                           setSelectedCityFilter("All");
                         }
 
                         try {
-                          const res = await fetch(`/api/hospitals?location=${encodeURIComponent(query)}`);
+                          const url = matched
+                            ? `/api/hospitals?location=${encodeURIComponent(query)}&lat=${matched.lat}&lon=${matched.lon}`
+                            : `/api/hospitals?location=${encodeURIComponent(query)}`;
+                          const res = await fetch(url);
                           if (res.ok) {
-                            const data = (await res.json()) as { hospitals?: HospitalRecord[]; liveWebResults?: LiveWebHospitalFallback[] };
-                            if (Array.isArray(data.liveWebResults) && data.liveWebResults.length > 0) {
-                              setLiveWebResults(data.liveWebResults);
-                            } else {
-                              setLiveWebResults([]);
-                            }
-                            if (!matched && Array.isArray(data.hospitals) && data.hospitals.length > 0) {
-                              setFilteredHospitalIds(data.hospitals.map((h) => h.id));
-                              setAssistantNote(`Showing hospitals matching ${query}.`);
-                            } else if (!matched && (!data.liveWebResults || data.liveWebResults.length === 0)) {
-                              setFilteredHospitalIds(null);
-                              setAssistantNote(`No exact area coordinates for "${query}". Showing all verified hospitals across India.`);
-                            }
+                            const data = (await res.json()) as HospitalSearchApiResponse;
+                            const next = normalizeHospitalSearchResponse(
+                              data,
+                              query,
+                              matched,
+                              null,
+                              getPlainLanguageError("liveSearchUnavailable", selectedLangRef.current.code),
+                            );
+                            setLiveHospitals(next.liveHospitals);
+                            setLiveWebResults(next.liveWebResults);
+                            setLiveWebUnavailable(next.liveStatus === "unconfigured" || next.liveStatus === "error");
+                            setFilteredHospitalIds(next.matchedHospitalIds);
+                            setAssistantNote(next.statusNote);
                           }
                         } catch {
+                          setLiveHospitals([]);
                           setLiveWebResults([]);
+                          setLiveWebUnavailable(true);
+                          setAssistantNote(
+                            getPlainLanguageError("liveSearchUnavailable", selectedLangRef.current.code),
+                          );
                         }
                       }}
                       className="flex gap-2"
                     >
                       <input
+                        data-testid="booking-location-input"
                         type="text"
                         value={manualLocationInput}
                         onChange={(e) => setManualLocationInput(e.target.value)}
-                        placeholder="Or enter city or area (e.g. Bengaluru, Chennai, Hyderabad, Delhi)..."
+                        placeholder="Or enter city or area (e.g. Vijayawada, Bengaluru, Hyderabad, Delhi)..."
                         className="min-h-[50px] flex-1 rounded-xl border-2 border-stone-300 bg-white px-4 text-base text-[#100d0b] focus:border-[#0b5d4e] focus:outline-none"
                       />
                       <button
                         type="submit"
+                        data-testid="booking-set-location-btn"
                         className="min-h-[50px] rounded-xl border-2 border-[#100d0b] bg-white px-5 text-base font-bold text-[#100d0b] hover:bg-stone-100 whitespace-nowrap"
                       >
                         Set Location
                       </button>
                     </form>
+                    {locationState?.statusNote ? (
+                      <p className="mt-2.5 text-base font-semibold text-[#0b5d4e]">
+                        {locationState.statusNote}
+                      </p>
+                    ) : null}
                   </div>
                 </div>
 
-                {liveWebResults.length > 0 ? (
+                {effectiveLiveUnavailable && effectiveLiveHospitals.length === 0 && effectiveLiveWebResults.length === 0 ? (
+                  <div
+                    data-testid="live-web-unavailable-banner"
+                    className="mb-6 rounded-2xl border-2 border-amber-500 bg-amber-50 p-5"
+                  >
+                    <p className="text-lg font-bold text-amber-950">
+                      {getPlainLanguageError("liveSearchUnavailable", selectedLang.code)}
+                    </p>
+                  </div>
+                ) : null}
+
+                {(effectiveLiveHospitals.length > 0 || effectiveLiveWebResults.length > 0) ? (
                   <div className="mb-6 space-y-4">
                     <h3 className="text-xl font-bold text-[#100d0b]">
-                      Hospitals near you — live from the web
+                      Live web results
                     </h3>
-                    <p className="text-sm text-stone-600">
-                      Live unverified results from Olostep search. Please confirm by phone before booking.
+                    <p className="text-sm text-stone-700">
+                      Live web results are unverified directory additions. Please confirm by phone before booking; no slot is guaranteed.
                     </p>
-                    {liveWebResults.map((live, idx) => (
-                      <div
-                        key={idx}
-                        data-testid="live-web-hospital-result"
-                        className="rounded-2xl border-2 border-amber-600 bg-amber-50 p-5 space-y-3"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="rounded-full bg-amber-200 px-3 py-1 text-xs font-bold text-amber-900">
-                            Live from the web — not verified
-                          </span>
-                          <span className="text-xs font-semibold text-amber-800">
-                            Please confirm by phone before booking
-                          </span>
-                        </div>
-                        <p className="text-lg font-bold text-amber-950">
-                          {live.label}
-                        </p>
-                        <p className="text-lg text-[#100d0b]">{live.text}</p>
-                        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-amber-200">
-                          {live.sourceUrl ? (
-                            <a
-                              href={live.sourceUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-base font-bold text-[#0b5d4e] underline"
-                            >
-                              Source: {live.sourceUrl}
-                            </a>
-                          ) : null}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              // Create a request booking for live web hospital
-                              const liveHospName = live.text.split(".")[0] || "Live Web Hospital";
-                              const requestAppt: AppointmentRecord = {
-                                id: `APT-REQ-${Date.now()}`,
-                                patientId: "PAT-WEB-REQ",
-                                patientName: patientNameRef.current.trim() || "Walk-in Patient",
-                                patientPhone: "",
-                                doctorId: "DR-LIVE-1",
-                                doctorName: "General OPD (Live Request)",
-                                speciality: "General Medicine",
-                                hospitalName: liveHospName,
-                                slotId: "SLOT-LIVE-1",
-                                date: "2026-12-04",
-                                time: "09:30 AM",
-                                status: "confirmed",
-                                createdAt: new Date().toISOString(),
-                              };
-                              // Tag status as Request - please confirm by phone
-                              (requestAppt as any).isRequest = true;
-                              const currentState = dbStateRef.current;
-                              if (currentState) {
-                                applyAndMirrorState({
-                                  ...currentState,
-                                  appointments: [requestAppt, ...currentState.appointments],
-                                });
-                              }
-                              setConfirmedBooking(requestAppt);
-                              setBookingStep("done");
-                              bookingStepRef.current = "done";
-                              onAppointmentChange?.();
-                            }}
-                            className="rounded-xl bg-[#0b5d4e] px-4 py-2.5 text-base font-bold text-white hover:bg-[#094a3e]"
+                    {effectiveLiveHospitals.length > 0 ? (
+                      <div className="grid gap-4 sm:grid-cols-2">
+                        {effectiveLiveHospitals.map((item) => (
+                          <div
+                            key={item.id}
+                            data-testid="live-web-hospital-result"
+                            className="rounded-2xl border-2 border-amber-600 bg-amber-50 p-5 flex flex-col justify-between gap-3"
                           >
-                            Request Booking (Confirm by Phone) →
-                          </button>
-                        </div>
+                            <div className="space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="rounded-full bg-amber-200 px-3 py-1 text-xs font-bold text-amber-900">
+                                  Live web result
+                                </span>
+                                {item.distanceText ? (
+                                  <span className="rounded-full bg-teal-100 px-2.5 py-0.5 text-xs font-bold text-[#0b5d4e]">
+                                    {item.distanceText}
+                                  </span>
+                                ) : null}
+                              </div>
+                              <p className="text-xl font-bold text-[#100d0b]">
+                                {item.name}
+                              </p>
+                              {(item.area || item.city) ? (
+                                <p className="text-base font-medium text-stone-700">
+                                  {[item.area, item.city].filter(Boolean).join(", ")}
+                                </p>
+                              ) : null}
+                              {item.specialities && item.specialities.length > 0 ? (
+                                <p className="text-sm text-stone-600">
+                                  {item.specialities.join(" · ")}
+                                </p>
+                              ) : null}
+                              {item.phone ? (
+                                <p className="text-base font-semibold text-amber-900">
+                                  Phone (unverified): {item.phone}
+                                </p>
+                              ) : null}
+                              {item.sourceUrl ? (
+                                <a
+                                  href={item.sourceUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-block text-sm font-bold text-[#0b5d4e] underline break-all"
+                                >
+                                  Source: {item.sourceUrl}
+                                </a>
+                              ) : null}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => enterStep3WithLiveHospital(item)}
+                              className="w-full min-h-[50px] rounded-xl bg-[#0b5d4e] px-4 py-2.5 text-base font-bold text-white hover:bg-[#094a3e]"
+                            >
+                              Request this appointment →
+                            </button>
+                          </div>
+                        ))}
                       </div>
-                    ))}
+                    ) : (
+                      effectiveLiveWebResults.map((live, idx) => (
+                        <div
+                          key={idx}
+                          data-testid="live-web-hospital-result"
+                          className="rounded-2xl border-2 border-amber-600 bg-amber-50 p-5 space-y-3"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="rounded-full bg-amber-200 px-3 py-1 text-xs font-bold text-amber-900">
+                              Live web result
+                            </span>
+                            <span className="text-xs font-semibold text-amber-800">
+                              Please confirm by phone before booking; no slot is guaranteed.
+                            </span>
+                          </div>
+                          <p className="text-lg text-[#100d0b]">{live.text}</p>
+                          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-amber-200">
+                            {live.sourceUrl ? (
+                              <a
+                                href={live.sourceUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-base font-bold text-[#0b5d4e] underline break-all"
+                              >
+                                Source: {live.sourceUrl}
+                              </a>
+                            ) : <span />}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                enterStep3WithLiveHospital({
+                                  id: `LIVE-SUMMARY-${idx + 1}`,
+                                  name:
+                                    live.text.split(".")[0]?.trim() ||
+                                    locationState?.query ||
+                                    "Live Web Hospital",
+                                  city: locationState?.query || "",
+                                  sourceUrl: live.sourceUrl,
+                                  verified: false,
+                                  label: "Live web result",
+                                })
+                              }
+                              className="rounded-xl bg-[#0b5d4e] px-4 py-2.5 text-base font-bold text-white hover:bg-[#094a3e]"
+                            >
+                              Request this appointment →
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
                   </div>
                 ) : null}
 
@@ -2763,19 +3423,38 @@ export function CareCallConsole({
                         2. {copy.timeLabel}
                       </p>
                       <div className="grid gap-3 sm:grid-cols-2">
-                        {slotsForSelectedDate.map((slot) => (
-                          <button
-                            key={slot.id}
-                            type="button"
-                            onClick={() => enterStep3WithSlot(slot)}
-                            className="flex min-h-[68px] items-center justify-center gap-3 rounded-2xl border-2 border-[#0b5d4e] bg-teal-50 px-6 py-4 text-xl font-bold text-[#0b5d4e] transition-colors hover:bg-[#0b5d4e] hover:text-white tabular-nums"
-                          >
-                            <Calendar size={22} />
-                            <span>
-                              {slot.time} · {copy.periods[slot.period]}
-                            </span>
-                          </button>
-                        ))}
+                        {slotsForSelectedDate.map((slot) =>
+                          slot.available ? (
+                            <button
+                              key={slot.id}
+                              type="button"
+                              onClick={() => enterStep3WithSlot(slot)}
+                              className="flex min-h-[68px] items-center justify-center gap-3 rounded-2xl border-2 border-[#0b5d4e] bg-teal-50 px-6 py-4 text-xl font-bold text-[#0b5d4e] transition-colors hover:bg-[#0b5d4e] hover:text-white tabular-nums"
+                            >
+                              <Calendar size={22} />
+                              <span>
+                                {slot.time} · {copy.periods[slot.period]}
+                              </span>
+                            </button>
+                          ) : (
+                            <button
+                              key={slot.id}
+                              type="button"
+                              disabled
+                              aria-disabled="true"
+                              data-testid={`slot-unavailable-${slot.id}`}
+                              className="flex min-h-[68px] cursor-not-allowed items-center justify-between gap-3 rounded-2xl border-2 border-stone-300 bg-stone-100 px-6 py-4 text-xl font-bold text-stone-500 opacity-75 tabular-nums"
+                            >
+                              <span className="inline-flex items-center gap-2 line-through">
+                                <Calendar size={20} />
+                                {slot.time} · {copy.periods[slot.period]}
+                              </span>
+                              <span className="rounded-full bg-stone-200 px-3 py-1 text-sm font-bold text-stone-700">
+                                Unavailable
+                              </span>
+                            </button>
+                          ),
+                        )}
                       </div>
                     </div>
                   </div>
@@ -2784,7 +3463,159 @@ export function CareCallConsole({
             ) : null}
 
             {/* STEP 3: CONFIRM (READ ALOUD + BIG YES / NO BUTTONS) */}
-            {bookingStep === "confirm" &&
+            {bookingStep === "confirm" && selectedLiveRequest ? (
+              <div data-testid="step-confirm-booking">
+                <div className="mb-5 flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center gap-4">
+                    <button
+                      type="button"
+                      onClick={declineConfirmationAndGoBack}
+                      className="inline-flex min-h-[54px] items-center gap-2 rounded-xl border-2 border-[#100d0b] bg-white px-5 py-2 text-lg font-bold text-[#100d0b] hover:bg-stone-100"
+                    >
+                      <ArrowLeft size={20} />
+                      {copy.backBtn}
+                    </button>
+                    <h2 className="text-2xl font-bold text-[#100d0b] sm:text-3xl">
+                      {copy.step3Heading}
+                    </h2>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      speakText(
+                        buildLiveRequestReadbackSpeech(
+                          {
+                            hospitalName: selectedLiveRequest.name,
+                            city: selectedLiveRequest.city,
+                          },
+                          selectedLang.code,
+                        ),
+                        selectedLang,
+                        true,
+                      )
+                    }
+                    className="inline-flex min-h-[54px] items-center gap-2 rounded-xl border-2 border-[#0b5d4e] bg-white px-5 py-2 text-lg font-bold text-[#0b5d4e] hover:bg-teal-50"
+                  >
+                    <Volume2 size={22} />
+                    {copy.listenAgainBtn}
+                  </button>
+                </div>
+
+                <div className="mb-5 rounded-2xl border-2 border-amber-500 bg-amber-50 p-5">
+                  <span className="inline-block rounded-full bg-amber-200 px-3 py-1 text-xs font-bold text-amber-950">
+                    Live web result
+                  </span>
+                  <p className="mt-2 text-xl font-bold text-amber-950">
+                    Request this appointment — we will confirm by phone; no slot is guaranteed.
+                  </p>
+                </div>
+
+                <div className="grid gap-4 rounded-2xl border-2 border-stone-300 bg-[#fcfaf7] p-6 sm:grid-cols-2">
+                  <div>
+                    <p className="text-lg font-semibold text-stone-700">
+                      {copy.hospitalLabel}
+                    </p>
+                    <p className="mt-1 text-2xl font-bold text-[#100d0b]">
+                      {selectedLiveRequest.name}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-lg font-semibold text-stone-700">
+                      City & Area
+                    </p>
+                    <p className="mt-1 text-2xl font-bold text-[#100d0b]">
+                      {[selectedLiveRequest.area, selectedLiveRequest.city]
+                        .filter(Boolean)
+                        .join(", ") || "Live web result"}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-lg font-semibold text-stone-700">
+                      {copy.timeLabel}
+                    </p>
+                    <p className="mt-1 text-xl font-bold text-amber-900">
+                      To be confirmed by phone (no slot guaranteed)
+                    </p>
+                  </div>
+                  {selectedLiveRequest.phone ? (
+                    <div>
+                      <p className="text-lg font-semibold text-stone-700">
+                        Phone (unverified)
+                      </p>
+                      <p className="mt-1 text-xl font-bold text-[#100d0b]">
+                        {selectedLiveRequest.phone}
+                      </p>
+                    </div>
+                  ) : null}
+                  {selectedLiveRequest.sourceUrl ? (
+                    <div className="sm:col-span-2">
+                      <p className="text-lg font-semibold text-stone-700">
+                        Source
+                      </p>
+                      <a
+                        href={selectedLiveRequest.sourceUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="mt-1 inline-block text-base font-bold text-[#0b5d4e] underline break-all"
+                      >
+                        {selectedLiveRequest.sourceUrl}
+                      </a>
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="mt-5">
+                  <label
+                    htmlFor="booking-patient-name"
+                    className="mb-2 block text-lg font-bold text-[#100d0b]"
+                  >
+                    {copy.patientLabel} Name (Optional)
+                  </label>
+                  <input
+                    id="booking-patient-name"
+                    type="text"
+                    value={patientName}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setPatientName(val);
+                      patientNameRef.current = val;
+                      persistBookingSession({ patientName: val }, false);
+                    }}
+                    onBlur={() =>
+                      persistBookingSession({ patientName: patientNameRef.current }, true)
+                    }
+                    placeholder="Enter patient name if you like"
+                    className="min-h-[54px] w-full rounded-xl border-2 border-stone-300 bg-white px-4 text-lg font-medium text-[#100d0b] placeholder:text-stone-500 focus:border-[#0b5d4e] focus:outline-none"
+                  />
+                </div>
+
+                <p className="mt-7 text-2xl font-bold text-[#100d0b] sm:text-3xl">
+                  Request this appointment?
+                </p>
+
+                <div className="mt-5 grid gap-4 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    data-testid="confirm-booking-yes"
+                    disabled={isConfirming}
+                    onClick={() => void confirmCurrentBooking()}
+                    className="min-h-[72px] rounded-2xl bg-[#0b5d4e] px-6 py-4 text-2xl font-bold text-white transition-colors hover:bg-[#094a3e] disabled:opacity-50"
+                  >
+                    {isConfirming ? copy.savingText : "Yes, Request Appointment"}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="confirm-booking-no"
+                    disabled={isConfirming}
+                    onClick={declineConfirmationAndGoBack}
+                    className="min-h-[72px] rounded-2xl border-2 border-[#100d0b] bg-white px-6 py-4 text-2xl font-bold text-[#100d0b] transition-colors hover:bg-stone-100"
+                  >
+                    {copy.backBtn}
+                  </button>
+                </div>
+              </div>
+            ) : bookingStep === "confirm" &&
             selectedHospital &&
             selectedDoctor &&
             selectedSlot ? (
@@ -2861,6 +3692,16 @@ export function CareCallConsole({
                       {selectedSlot.time} · {copy.periods[selectedSlot.period]}
                     </p>
                   </div>
+                  {hasProvidedPatientName(patientName) ? (
+                    <div className="sm:col-span-2">
+                      <p className="text-lg font-semibold text-stone-700">
+                        {copy.patientLabel}
+                      </p>
+                      <p className="mt-1 text-2xl font-bold text-[#100d0b]">
+                        {patientName.trim()}
+                      </p>
+                    </div>
+                  ) : null}
                 </div>
 
                 <div className="mt-5">

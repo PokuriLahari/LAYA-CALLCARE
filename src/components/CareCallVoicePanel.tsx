@@ -19,10 +19,12 @@ import {
   loadCachedDirectory,
   loadHomeChatHistory,
   loadMirroredBookings,
+  loadPreferredWelcomeLanguage,
   markBookingCancelled,
   saveCachedDirectory,
   saveHomeChatHistory,
   saveMirroredBookings,
+  savePreferredWelcomeLanguage,
 } from "../utils/bookingPersistence";
 import {
   classifyApiFailure,
@@ -39,25 +41,40 @@ import type {
   AppointmentRecord,
   CareCallDatabaseState,
   ChatTurn,
+  HospitalRecord,
+  LiveHospitalItem,
+  LiveWebHospitalFallback,
   SlotRecord,
   SupportedLanguage,
   ToolEvent,
 } from "../types/laya";
 
 interface CareCallVoicePanelProps {
+  initialLangCode?: string;
+  activeLocation?: string;
+  onLanguageChange?: (code: string) => void;
   onOpenBooking: () => void;
   onAppointmentChange?: () => void;
+  onLocationToolEvents?: (toolEvents: ToolEvent[]) => void;
+  onRequestLiveHospital?: (item: LiveHospitalItem) => void;
 }
 
 const PRIMARY_LANGUAGES = INDIAN_LANGUAGES.slice(0, 6);
 
 export function CareCallVoicePanel({
+  initialLangCode,
+  activeLocation,
+  onLanguageChange,
   onOpenBooking,
   onAppointmentChange,
+  onLocationToolEvents,
+  onRequestLiveHospital,
 }: CareCallVoicePanelProps) {
   const initialHome = loadHomeChatHistory();
+  const preferredLangCode =
+    initialLangCode || loadPreferredWelcomeLanguage() || initialHome.languageCode;
   const initialLang =
-    INDIAN_LANGUAGES.find((l) => l.code === initialHome.languageCode) ||
+    INDIAN_LANGUAGES.find((l) => l.code === preferredLangCode) ||
     INDIAN_LANGUAGES[0];
 
   const [selectedLang, setSelectedLang] =
@@ -176,12 +193,17 @@ export function CareCallVoicePanel({
       if (messagesRef.current.length === 0 && serverHomeMessages.length > 0) {
         setMessages(serverHomeMessages);
         messagesRef.current = serverHomeMessages;
+        const explicitWelcomeLang = loadPreferredWelcomeLanguage();
         const savedLangCode =
-          serverState.conversations?.homeLanguageCode || selectedLangRef.current.code;
-        const foundLang = INDIAN_LANGUAGES.find((l) => l.code === savedLangCode);
-        if (foundLang) {
-          setSelectedLang(foundLang);
-          selectedLangRef.current = foundLang;
+          explicitWelcomeLang ||
+          serverState.conversations?.homeLanguageCode ||
+          selectedLangRef.current.code;
+        if (!explicitWelcomeLang) {
+          const foundLang = INDIAN_LANGUAGES.find((l) => l.code === savedLangCode);
+          if (foundLang) {
+            setSelectedLang(foundLang);
+            selectedLangRef.current = foundLang;
+          }
         }
         saveHomeChatHistory(serverHomeMessages, savedLangCode);
       }
@@ -330,6 +352,10 @@ export function CareCallVoicePanel({
     selectedLangRef.current = lang;
     setEmergencyAlert(null);
     setPlainError(null);
+    if (lang.code === "te" || lang.code === "hi" || lang.code === "en") {
+      savePreferredWelcomeLanguage(lang.code);
+    }
+    onLanguageChange?.(lang.code);
     saveHomeChatHistory(messagesRef.current, lang.code);
     void fetch("/api/conversation", {
       method: "POST",
@@ -788,6 +814,7 @@ export function CareCallVoicePanel({
           languageCode: selectedLangRef.current.code,
           languageName: selectedLangRef.current.name,
           history: buildApiHistory(priorTurns, 12),
+          activeLocation: activeLocation || "",
         }),
       });
 
@@ -836,6 +863,14 @@ export function CareCallVoicePanel({
 
       if (Array.isArray(data.toolEvents)) {
         setLastToolEvents(data.toolEvents);
+        onLocationToolEvents?.(data.toolEvents);
+        for (const ev of data.toolEvents) {
+          const diag = (ev.result as { olostepDiagnostic?: string } | undefined)
+            ?.olostepDiagnostic;
+          if (diag) {
+            console.log(`[CareCall] olostep=${diag}`);
+          }
+        }
       }
 
       void syncState();
@@ -1256,25 +1291,189 @@ export function CareCallVoicePanel({
 
               {/* TOOL EVENTS SUMMARY */}
               {lastToolEvents.length > 0 && (
-                <div className="rounded-xl border border-teal-200 bg-teal-50/60 p-4">
-                  <p className="text-xs font-bold uppercase tracking-wider text-[#0b5d4e]">
-                    Verified OPD Directory Information
-                  </p>
-                  <div className="mt-2 space-y-2">
-                    {lastToolEvents.map((ev, i) => (
+                <div className="space-y-3">
+                  {lastToolEvents.map((ev, i) => {
+                    const res = (ev.result || {}) as {
+                      hospitals?: HospitalRecord[];
+                      liveHospitals?: LiveHospitalItem[];
+                      liveWebResult?: LiveWebHospitalFallback;
+                      liveWebStatus?: "ok" | "unconfigured" | "error" | "empty";
+                      nearbyAlternatives?: HospitalRecord[];
+                      code?: string;
+                    };
+                    if (ev.name === "find_hospitals") {
+                      const verifiedCount = Array.isArray(res.hospitals)
+                        ? res.hospitals.length
+                        : 0;
+                      const liveList = Array.isArray(res.liveHospitals)
+                        ? res.liveHospitals
+                        : [];
+                      const showLive = liveList.length > 0 || Boolean(res.liveWebResult);
+                      const showUnavailable =
+                        !showLive &&
+                        (res.liveWebStatus === "unconfigured" ||
+                          res.liveWebStatus === "error");
+
+                      return (
+                        <div key={`find-hospitals-${i}`} className="space-y-3">
+                          {verifiedCount > 0 ? (
+                            <div className="rounded-xl border border-teal-200 bg-teal-50/60 p-3.5 text-sm text-stone-800 flex items-center justify-between gap-2">
+                              <span className="font-semibold">
+                                Verified Hospitals Found ({verifiedCount})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={onOpenBooking}
+                                className="text-xs font-bold text-[#0b5d4e] underline"
+                              >
+                                Book via 3-step flow →
+                              </button>
+                            </div>
+                          ) : null}
+
+                          {showLive ? (
+                            <div
+                              data-testid="home-olostep-live-card"
+                              className="rounded-xl border-2 border-amber-500 bg-amber-50 p-4 space-y-3"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="rounded-full bg-amber-200 px-3 py-0.5 text-xs font-bold text-amber-950">
+                                  Live web result
+                                </span>
+                                <span className="text-xs font-semibold text-amber-900">
+                                  Please confirm by phone before booking; no slot is guaranteed.
+                                </span>
+                              </div>
+
+                              {liveList.length > 0 ? (
+                                <div className="space-y-2.5">
+                                  {liveList.map((item) => (
+                                    <div
+                                      key={item.id}
+                                      className="rounded-lg border border-amber-300 bg-white p-3 space-y-1.5"
+                                    >
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <p className="text-sm font-bold text-[#100d0b]">
+                                          {item.name}
+                                        </p>
+                                        {item.distanceText ? (
+                                          <span className="rounded-full bg-teal-100 px-2 py-0.5 text-[11px] font-bold text-[#0b5d4e]">
+                                            {item.distanceText}
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                      {(item.area || item.city) ? (
+                                        <p className="text-xs text-stone-600">
+                                          {[item.area, item.city].filter(Boolean).join(", ")}
+                                        </p>
+                                      ) : null}
+                                      {item.phone ? (
+                                        <p className="text-xs font-semibold text-amber-900">
+                                          Phone (unverified): {item.phone}
+                                        </p>
+                                      ) : null}
+                                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                        {item.sourceUrl ? (
+                                          <a
+                                            href={item.sourceUrl}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="text-xs font-bold text-[#0b5d4e] underline break-all"
+                                          >
+                                            Source: {item.sourceUrl}
+                                          </a>
+                                        ) : <span />}
+                                        {onRequestLiveHospital ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => onRequestLiveHospital(item)}
+                                            className="rounded-lg bg-[#0b5d4e] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#094a3e]"
+                                          >
+                                            Request this appointment
+                                          </button>
+                                        ) : null}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : res.liveWebResult ? (
+                                <>
+                                  <p className="text-sm font-medium text-[#100d0b]">
+                                    {res.liveWebResult.text}
+                                  </p>
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    {res.liveWebResult.sourceUrl ? (
+                                      <a
+                                        href={res.liveWebResult.sourceUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-block text-xs font-bold text-[#0b5d4e] underline break-all"
+                                      >
+                                        Source: {res.liveWebResult.sourceUrl}
+                                      </a>
+                                    ) : <span />}
+                                    {onRequestLiveHospital ? (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onRequestLiveHospital({
+                                            id: `LIVE-CHAT-${i}`,
+                                            name:
+                                              res.liveWebResult?.text.split(".")[0]?.trim() ||
+                                              "Live Hospital",
+                                            city: String(ev.args?.location ?? ""),
+                                            sourceUrl: res.liveWebResult?.sourceUrl || null,
+                                            verified: false,
+                                            label: "Live web result",
+                                          })
+                                        }
+                                        className="rounded-lg bg-[#0b5d4e] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#094a3e]"
+                                      >
+                                        Request this appointment
+                                      </button>
+                                    ) : null}
+                                  </div>
+                                </>
+                              ) : null}
+                            </div>
+                          ) : null}
+
+                          {showUnavailable ? (
+                            <div
+                              data-testid="home-olostep-unavailable-card"
+                              className="rounded-xl border-2 border-amber-400 bg-amber-50 p-4 space-y-2"
+                            >
+                              <p className="text-sm font-bold text-amber-950">
+                                {getPlainLanguageError("liveSearchUnavailable", selectedLang.code)}
+                              </p>
+                              {Array.isArray(res.nearbyAlternatives) && res.nearbyAlternatives.length > 0 ? (
+                                <p className="text-xs font-medium text-stone-700">
+                                  Verified directory alternatives:{" "}
+                                  {res.nearbyAlternatives
+                                    .slice(0, 3)
+                                    .map((h) => `${h.name} (${h.city})`)
+                                    .join(" · ")}
+                                </p>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    }
+                    return (
                       <div
                         key={i}
-                        className="text-sm text-stone-800 flex items-center justify-between"
+                        className="rounded-xl border border-teal-200 bg-teal-50/60 p-3.5 text-sm text-stone-800 flex items-center justify-between"
                       >
                         <span className="font-semibold">
-                          {ev.name === "find_hospitals"
-                            ? "Verified Hospitals Found"
-                            : ev.name === "get_available_slots" ||
-                                ev.name === "search_doctors"
-                              ? "Doctor Availability Checked"
-                              : ev.name === "book_appointment"
-                                ? "Appointment Confirmed"
-                                : "OPD Directory Updated"}
+                          {ev.name === "get_available_slots" ||
+                              ev.name === "search_doctors"
+                            ? "Doctor Availability Checked"
+                            : ev.name === "book_appointment"
+                              ? res.code === "DUPLICATE_BOOKING"
+                                ? "Already Booked"
+                                : "Appointment Confirmed"
+                              : "OPD Directory Updated"}
                         </span>
                         <button
                           type="button"
@@ -1284,15 +1483,15 @@ export function CareCallVoicePanel({
                           Book via 3-step flow →
                         </button>
                       </div>
-                    ))}
-                  </div>
+                    );
+                  })}
                 </div>
               )}
 
               {/* 3 QUICK PROMPT CHIPS */}
               <div>
                 <p className="text-xs font-bold uppercase tracking-wider text-stone-500 mb-2">
-                  Try asking in {selectedLang.name}:
+                  {`Try asking in ${selectedLang.name}:`}
                 </p>
                 <div className="flex flex-wrap gap-2">
                   {quickPrompts.map((prompt, idx) => (
@@ -1321,7 +1520,7 @@ export function CareCallVoicePanel({
                 htmlFor="carecall-chat-input"
                 className="block text-sm font-semibold text-stone-700 mb-1.5"
               >
-                Type your message in {selectedLang.name}
+                {`Type your message in ${selectedLang.name}`}
               </label>
               <div className="flex gap-2">
                 <input
@@ -1329,7 +1528,11 @@ export function CareCallVoicePanel({
                   type="text"
                   value={inputText}
                   onChange={(e) => setInputText(e.target.value)}
-                  placeholder={`Type in ${selectedLang.nativeName} or English...`}
+                  placeholder={
+                    selectedLang.code === "en"
+                      ? "Type your message in English..."
+                      : `Type in ${selectedLang.nativeName} or English...`
+                  }
                   disabled={isSending}
                   className="flex-1 rounded-xl border-2 border-stone-300 px-4 py-3 text-base text-[#100d0b] placeholder-stone-400 focus:border-[#0b5d4e] focus:outline-none"
                 />
@@ -1392,7 +1595,11 @@ export function CareCallVoicePanel({
             </div>
           ) : (
             <div className="grid gap-4 sm:grid-cols-2">
-              {upcomingAppointments.map((apt) => (
+              {upcomingAppointments.map((apt) => {
+                const isPhoneRequest =
+                  apt.bookingType === "phone_confirmation_request" ||
+                  apt.status === "request";
+                return (
                 <div
                   key={apt.id}
                   className="rounded-2xl border border-stone-300 bg-white p-5 shadow-sm space-y-3"
@@ -1405,9 +1612,25 @@ export function CareCallVoicePanel({
                       <p className="text-base font-semibold text-[#0b5d4e]">
                         {apt.doctorName} · {apt.speciality}
                       </p>
+                      {apt.sourceUrl ? (
+                        <a
+                          href={apt.sourceUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="mt-1 inline-block text-xs font-bold text-[#0b5d4e] underline break-all"
+                        >
+                          Source: {apt.sourceUrl}
+                        </a>
+                      ) : null}
                     </div>
-                    <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-bold text-emerald-800">
-                      Confirmed
+                    <span
+                      className={`rounded-full px-3 py-1 text-xs font-bold ${
+                        isPhoneRequest
+                          ? "bg-amber-100 text-amber-900"
+                          : "bg-emerald-100 text-emerald-800"
+                      }`}
+                    >
+                      {isPhoneRequest ? "Confirm by phone" : "Confirmed"}
                     </span>
                   </div>
 
@@ -1417,7 +1640,9 @@ export function CareCallVoicePanel({
                         Date
                       </span>
                       <span className="font-bold text-base">
-                        {formatBookingDateHuman(apt.date)}
+                        {isPhoneRequest || !apt.date
+                          ? "To be confirmed"
+                          : formatBookingDateHuman(apt.date)}
                       </span>
                     </div>
                     <div>
@@ -1425,9 +1650,17 @@ export function CareCallVoicePanel({
                         Time
                       </span>
                       <span className="font-bold text-base text-[#0b5d4e]">
-                        {apt.time}
+                        {isPhoneRequest ? "Confirm by phone" : apt.time}
                       </span>
                     </div>
+                    {apt.hospitalPhone ? (
+                      <div className="col-span-2">
+                        <span className="font-semibold text-stone-500 block">
+                          Phone (unverified)
+                        </span>
+                        <span className="font-medium">{apt.hospitalPhone}</span>
+                      </div>
+                    ) : null}
                     <div className="col-span-2">
                       <span className="font-semibold text-stone-500 block">
                         Patient
@@ -1535,13 +1768,15 @@ export function CareCallVoicePanel({
                     </div>
                   ) : (
                     <div className="flex gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => void handleOpenReschedule(apt)}
-                        className="flex-1 rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-bold text-stone-800 hover:bg-stone-50"
-                      >
-                        Reschedule
-                      </button>
+                      {!isPhoneRequest ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenReschedule(apt)}
+                          className="flex-1 rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-bold text-stone-800 hover:bg-stone-50"
+                        >
+                          Reschedule
+                        </button>
+                      ) : null}
                       <button
                         type="button"
                         onClick={() => setConfirmCancelId(apt.id)}
@@ -1552,7 +1787,8 @@ export function CareCallVoicePanel({
                     </div>
                   )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

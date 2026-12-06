@@ -1,6 +1,8 @@
 import type { AppointmentRecord, PatientRecord } from "../types/laya";
+import { formatIstDateReadable, getIstNowParts } from "./istTime";
 
 export const BOOKING_STORAGE_KEY = "laya_carecall_bookings_v1";
+export const WELCOME_LANGUAGE_STORAGE_KEY = "laya_carecall_welcome_lang_v1";
 
 export interface MirroredBookingStorage {
   appointments: AppointmentRecord[];
@@ -40,11 +42,17 @@ export function parseAppointmentTimestamp(dateStr: string, timeStr?: string): nu
 }
 
 export function isUpcomingAppointment(
-  appt: Pick<AppointmentRecord, "date" | "time" | "status">,
+  appt: Pick<AppointmentRecord, "date" | "time" | "status" | "bookingType">,
   referenceDate: Date = new Date(),
 ): boolean {
   if (appt.status === "cancelled") return false;
-  const todayStr = referenceDate.toISOString().slice(0, 10);
+  if (
+    appt.bookingType === "phone_confirmation_request" ||
+    appt.status === "request"
+  ) {
+    return true;
+  }
+  const todayStr = getIstNowParts(referenceDate).isoDate;
   return appt.date >= todayStr;
 }
 
@@ -58,32 +66,51 @@ export function filterUpcomingAppointments(
 }
 
 export function formatBookingDateHuman(dateIso: string): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateIso.trim());
-  if (!match) return dateIso;
-  const dt = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-  return dt.toLocaleDateString("en-IN", {
-    weekday: "short",
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-  });
+  return formatIstDateReadable(dateIso);
 }
 
 export function buildBookingConfirmationSpeech(
   appt: Pick<
     AppointmentRecord,
-    "hospitalName" | "doctorName" | "date" | "time" | "patientName" | "status"
+    | "hospitalName"
+    | "doctorName"
+    | "date"
+    | "time"
+    | "patientName"
+    | "status"
+    | "bookingType"
   >,
   languageCode: string,
 ): string {
+  const hasNamedPatient =
+    Boolean(appt.patientName?.trim()) &&
+    appt.patientName.trim().toLowerCase() !== "walk-in patient";
+  const patientSuffixEn = hasNamedPatient ? ` Patient: ${appt.patientName.trim()}.` : "";
+  const patientSuffixTe = hasNamedPatient ? ` రోగి పేరు: ${appt.patientName.trim()}.` : "";
+  const patientSuffixHi = hasNamedPatient ? ` मरीज़: ${appt.patientName.trim()}।` : "";
+
+  if (
+    appt.bookingType === "phone_confirmation_request" ||
+    appt.status === "request"
+  ) {
+    switch (languageCode.toLowerCase()) {
+      case "te":
+        return `మీ అపాయింట్‌మెంట్ అభ్యర్థన సేవ్ చేయబడింది.${patientSuffixTe} ఆసుపత్రి: ${appt.hospitalName}. మేము ఫోన్ ద్వారా నిర్ధారిస్తాము; సమయం ఇంకా ఖాయం కాలేదు.`;
+      case "hi":
+        return `आपका अपॉइंटमेंट अनुरोध सहेज लिया गया है।${patientSuffixHi} अस्पताल: ${appt.hospitalName}। हम फोन करके समय की पुष्टि करेंगे; अभी कोई स्लॉट पक्का नहीं है।`;
+      default:
+        return `Your appointment request is saved.${patientSuffixEn} Hospital: ${appt.hospitalName}. We will confirm by phone; no slot is guaranteed.`;
+    }
+  }
+
   const readableDate = formatBookingDateHuman(appt.date);
   const action = appt.status === "rescheduled" ? "rescheduled" : "confirmed";
 
   switch (languageCode.toLowerCase()) {
     case "te":
-      return `మీ అపాయింట్‌మెంట్ నిర్ధారించబడింది. ఆసుపత్రి: ${appt.hospitalName}. డాక్టర్: ${appt.doctorName}. తేదీ: ${readableDate}, సమయం: ${appt.time}.`;
+      return `మీ అపాయింట్‌మెంట్ నిర్ధారించబడింది.${patientSuffixTe} ఆసుపత్రి: ${appt.hospitalName}. డాక్టర్: ${appt.doctorName}. తేదీ: ${readableDate}, సమయం: ${appt.time}.`;
     case "hi":
-      return `आपका अपॉइंटमेंट पक्का हो गया है। अस्पताल: ${appt.hospitalName}। डॉक्टर: ${appt.doctorName}। तारीख: ${readableDate}, समय: ${appt.time}।`;
+      return `आपका अपॉइंटमेंट पक्का हो गया है।${patientSuffixHi} अस्पताल: ${appt.hospitalName}। डॉक्टर: ${appt.doctorName}। तारीख: ${readableDate}, समय: ${appt.time}।`;
     case "ta":
       return `உங்கள் மருத்துவமனை நேரம் உறுதி செய்யப்பட்டது. மருத்துவமனை: ${appt.hospitalName}. மருத்துவர்: ${appt.doctorName}. தேதி: ${readableDate}, நேரம்: ${appt.time}.`;
     case "kn":
@@ -91,7 +118,7 @@ export function buildBookingConfirmationSpeech(
     case "ml":
       return `നിങ്ങളുടെ അപ്പോയിന്റ്മെന്റ് സ്ഥിരീകരിച്ചു. ആശുപത്രി: ${appt.hospitalName}. ഡോക്ടർ: ${appt.doctorName}. തീയതി: ${readableDate}, സമയം: ${appt.time}.`;
     default:
-      return `Your appointment is ${action}. Hospital: ${appt.hospitalName}. Doctor: ${appt.doctorName}. Date: ${readableDate} at ${appt.time}.`;
+      return `Your appointment is ${action}.${patientSuffixEn} Hospital: ${appt.hospitalName}. Doctor: ${appt.doctorName}. Date: ${readableDate} at ${appt.time}.`;
   }
 }
 
@@ -384,5 +411,35 @@ export function buildApiHistory(
     text: t.text,
   }));
 }
+
+export function loadPreferredWelcomeLanguage(
+  storage: Pick<Storage, "getItem"> | undefined = typeof window !== "undefined"
+    ? window.localStorage
+    : undefined,
+): "te" | "hi" | "en" | null {
+  if (!storage) return null;
+  try {
+    const val = storage.getItem(WELCOME_LANGUAGE_STORAGE_KEY);
+    if (val === "te" || val === "hi" || val === "en") return val;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function savePreferredWelcomeLanguage(
+  langCode: "te" | "hi" | "en",
+  storage: Pick<Storage, "setItem"> | undefined = typeof window !== "undefined"
+    ? window.localStorage
+    : undefined,
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(WELCOME_LANGUAGE_STORAGE_KEY, langCode);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 
 

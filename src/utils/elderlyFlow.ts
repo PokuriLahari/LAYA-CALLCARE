@@ -1,5 +1,6 @@
 import type { DoctorRecord, HospitalRecord, SlotRecord } from "../types/laya.ts";
 import { formatBookingDateHuman } from "./bookingPersistence.ts";
+import { parseRequestedDateAndPeriodIst } from "./istTime.ts";
 
 export type ElderlyLangCode = "te" | "hi" | "en";
 
@@ -8,9 +9,12 @@ export type ElderlyErrorKind =
   | "voiceUnclear"
   | "noInternet"
   | "assistantFailed"
+  | "rateLimited"
+  | "liveSearchUnavailable"
   | "slotsLoadFailed"
   | "bookingSaveFailed"
   | "slotTaken"
+  | "duplicateBooking"
   | "rescheduleFailed"
   | "cancelFailed";
 
@@ -146,12 +150,18 @@ const COPY_BY_LANG: Record<ElderlyLangCode, ElderlyCopyBundle> = {
         "You are not connected to the internet right now, so please tap a hospital and time below to book.",
       assistantFailed:
         "The voice helper could not reply right now, so please tap a hospital or time button below to book.",
+      rateLimited:
+        "The voice helper is busy right now. Please wait a few seconds or tap a hospital and time button below to book.",
+      liveSearchUnavailable:
+        "Live web search is not available right now. Please choose one of the verified hospitals in our directory below.",
       slotsLoadFailed:
         "We could not load doctor times right now, so please tap Back and choose a hospital again.",
       bookingSaveFailed:
         "We could not save your booking right now, so please tap Yes, Confirm Booking again.",
       slotTaken:
-        "Someone else just took that time, so please tap No, Change Time to pick another time.",
+        "Someone else just took that time, so please pick another open time below.",
+      duplicateBooking:
+        "You already have this appointment booked. Review your existing booking below or choose another time.",
       rescheduleFailed:
         "We could not save your new time right now, so please pick a time and tap Save New Time again.",
       cancelFailed:
@@ -222,12 +232,18 @@ const COPY_BY_LANG: Record<ElderlyLangCode, ElderlyCopyBundle> = {
         "ఇప్పుడు ఇంటర్నెట్ కనెక్షన్ లేదు, కాబట్టి దయచేసి కింద ఉన్న ఆసుపత్రి మరియు సమయం బటన్‌లను నొక్కి బుక్ చేయండి.",
       assistantFailed:
         "వాయిస్ సహాయకుడు ఇప్పుడు స్పందించలేకపోయారు, కాబట్టి దయచేసి కింద ఉన్న ఆసుపత్రి లేదా సమయం బటన్‌ను నొక్కి బుక్ చేయండి.",
+      rateLimited:
+        "వాయిస్ సహాయకుడు ఇప్పుడు బిజీగా ఉన్నారు. దయచేసి కొద్ది సెకన్లు ఆగండి లేదా కింద ఉన్న ఆసుపత్రి మరియు సమయం బటన్లను నొక్కండి.",
+      liveSearchUnavailable:
+        "లైవ్ వెబ్ శోధన ఇప్పుడు అందుబాటులో లేదు. దయచేసి కింద ఉన్న మా ఆసుపత్రులలో ఒకదాన్ని ఎంచుకోండి.",
       slotsLoadFailed:
         "డాక్టర్ ఖాళీ సమయాలు ఇప్పుడు లోడ్ కాలేదు, దయచేసి వెనక్కి వెళ్లి మళ్ళీ ఆసుపత్రిని ఎంచుకోండి.",
       bookingSaveFailed:
         "మీ బుకింగ్ ఇప్పుడు సేవ్ కాలేదు, దయచేసి మళ్ళీ అవును, బుక్ చేయండి బటన్‌ను నొక్కండి.",
       slotTaken:
-        "ఆ సమయాన్ని ఇప్పుడే మరొకరు తీసుకున్నారు, దయచేసి వద్దు బటన్ నొక్కి వేరే సమయం ఎంచుకోండి.",
+        "ఆ సమయాన్ని ఇప్పుడే మరొకరు తీసుకున్నారు, దయచేసి కింద ఉన్న వేరే సమయాన్ని ఎంచుకోండి.",
+      duplicateBooking:
+        "మీకు ఇప్పటికే ఈ అపాయింట్‌మెంట్ బుక్ చేయబడింది. కింద మీ ప్రస్తుత బుకింగ్ చూడండి లేదా వేరే సమయాన్ని ఎంచుకోండి.",
       rescheduleFailed:
         "మీ కొత్త సమయం ఇప్పుడు సేవ్ కాలేదు, దయచేసి సమయం ఎంచుకుని మళ్ళీ కొత్త సమయం సేవ్ చేయండి నొక్కండి.",
       cancelFailed:
@@ -298,12 +314,18 @@ const COPY_BY_LANG: Record<ElderlyLangCode, ElderlyCopyBundle> = {
         "अभी इंटरनेट कनेक्शन नहीं है, इसलिए कृपया नीचे दिए गए अस्पताल और समय के बटन दबाकर बुकिंग करें।",
       assistantFailed:
         "आवाज़ सहायक अभी जवाब नहीं दे सका, इसलिए कृपया नीचे दिए गए अस्पताल या समय के बटन दबाकर बुकिंग करें।",
+      rateLimited:
+        "आवाज़ सहायक अभी व्यस्त है। कृपया कुछ सेकंड रुकें या नीचे अस्पताल और समय का बटन दबाकर बुक करें।",
+      liveSearchUnavailable:
+        "लाइव वेब खोज अभी उपलब्ध नहीं है। कृपया नीचे हमारी सूची में से किसी सत्यापित अस्पताल को चुनें।",
       slotsLoadFailed:
         "डॉक्टर के खाली समय अभी लोड नहीं हो सके, कृपया पीछे जाकर फिर से अस्पताल चुनें।",
       bookingSaveFailed:
         "आपकी बुकिंग अभी सेव नहीं हो सकी, कृपया फिर से हाँ, बुकिंग पक्की करें दबाएं।",
       slotTaken:
-        "वह समय अभी किसी और ने चुन लिया है, कृपया नहीं, समय बदलें दबाकर दूसरा समय चुनें।",
+        "वह समय अभी किसी और ने चुन लिया है, कृपया नीचे कोई दूसरा खाली समय चुनें।",
+      duplicateBooking:
+        "आपका यह अपॉइंटमेंट पहले से बुक है। नीचे अपनी मौजूदा बुकिंग देखें या कोई दूसरा समय चुनें।",
       rescheduleFailed:
         "आपका नया समय अभी सेव नहीं हो सका, कृपया समय चुनकर फिर से नया समय सेव करें दबाएं।",
       cancelFailed:
@@ -349,12 +371,22 @@ export function isNetworkOrOfflineError(
 
 export function classifyApiFailure(
   err: unknown,
-  fallbackKind: Exclude<ElderlyErrorKind, "micUnavailable" | "voiceUnclear" | "noInternet">,
+  fallbackKind: Exclude<
+    ElderlyErrorKind,
+    "micUnavailable" | "voiceUnclear" | "noInternet"
+  >,
   online: boolean = typeof navigator !== "undefined" ? navigator.onLine : true,
   statusCode?: number,
+  errorCode?: string,
 ): ElderlyErrorKind {
   if (isNetworkOrOfflineError(err, online)) {
     return "noInternet";
+  }
+  if (statusCode === 429) {
+    return "rateLimited";
+  }
+  if (errorCode === "DUPLICATE_BOOKING") {
+    return "duplicateBooking";
   }
   if (statusCode === 409 && fallbackKind === "bookingSaveFailed") {
     return "slotTaken";
@@ -423,6 +455,24 @@ export function buildBookingReadbackSpeech(
       return `आपने चुना है: ${params.hospitalName}, ${params.doctorName}, तारीख ${readableDate}, समय ${params.time}। क्या मैं यह बुकिंग पक्की कर दूँ?`;
     default:
       return `You chose ${params.hospitalName} with ${params.doctorName} on ${readableDate} at ${params.time}. Shall I confirm this booking?`;
+  }
+}
+
+export function buildLiveRequestReadbackSpeech(
+  params: {
+    hospitalName: string;
+    city?: string;
+  },
+  langCode: string,
+): string {
+  const cityPart = params.city ? `, ${params.city}` : "";
+  switch (langCode.toLowerCase()) {
+    case "te":
+      return `మీరు ${params.hospitalName}${cityPart} ఎంచుకున్నారు. ఈ అపాయింట్‌మెంట్ కోసం అభ్యర్థించండి — మేము ఫోన్ ద్వారా నిర్ధారిస్తాము; సమయం ఖాయమని హామీ లేదు. నేను ఈ అభ్యర్థనను పంపనా?`;
+    case "hi":
+      return `आपने ${params.hospitalName}${cityPart} चुना है। इस अपॉइंटमेंट का अनुरोध करें — हम फोन से पुष्टि करेंगे; कोई स्लॉट पक्का नहीं है। क्या मैं यह अनुरोध भेज दूँ?`;
+    default:
+      return `You chose ${params.hospitalName}${cityPart}. Request this appointment — we will confirm by phone; no slot is guaranteed. Shall I send this request?`;
   }
 }
 
@@ -524,46 +574,21 @@ export function matchHospitalFromVoice(
 export function matchSlotFromVoice(
   transcript: string,
   slots: SlotRecord[],
+  referenceDate: Date = new Date(),
 ): SlotRecord | null {
   const openSlots = slots.filter((s) => s.available);
   if (openSlots.length === 0) return null;
   const lower = transcript.trim().toLowerCase();
   if (!lower) return null;
 
-  // Filter by date first if user mentioned a date / day
+  // Filter by date first using IST calendar resolution
   let dateFiltered = openSlots;
-  const isoMatch = lower.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
-  const todayDate = new Date();
-  const todayIso = todayDate.toISOString().slice(0, 10);
-  const tomorrowDate = new Date(todayDate);
-  tomorrowDate.setUTCDate(tomorrowDate.getUTCDate() + 1);
-  const tomorrowIso = tomorrowDate.toISOString().slice(0, 10);
+  const { date: parsedDate, period: parsedPeriod } =
+    parseRequestedDateAndPeriodIst(transcript, referenceDate);
 
-  const weekdayPatterns: Array<{ dayIndex: number; pattern: RegExp }> = [
-    { dayIndex: 0, pattern: /\b(sun|sunday)\b|ఆదివారం|रविवार/ },
-    { dayIndex: 1, pattern: /\b(mon|monday)\b|సోమవారం|सोमवार/ },
-    { dayIndex: 2, pattern: /\b(tue|tuesday)\b|మంగళవారం|मंगलवार/ },
-    { dayIndex: 3, pattern: /\b(wed|wednesday)\b|బుధవారం|बुधवार/ },
-    { dayIndex: 4, pattern: /\b(thu|thursday)\b|గురువారం|गुरुवार/ },
-    { dayIndex: 5, pattern: /\b(fri|friday)\b|శుక్రవారం|शुक्रवार/ },
-    { dayIndex: 6, pattern: /\b(sat|saturday)\b|శనివారం|शनिवार/ },
-  ];
-  const matchedWeekday = weekdayPatterns.find((w) => w.pattern.test(lower));
-
-  if (isoMatch) {
-    const exact = openSlots.filter((s) => s.date === isoMatch[1]);
+  if (parsedDate) {
+    const exact = openSlots.filter((s) => s.date === parsedDate);
     if (exact.length > 0) dateFiltered = exact;
-  } else if (matchedWeekday) {
-    const byWeekday = openSlots.filter(
-      (s) => new Date(`${s.date}T12:00:00Z`).getUTCDay() === matchedWeekday.dayIndex,
-    );
-    if (byWeekday.length > 0) dateFiltered = byWeekday;
-  } else if (/tomorrow|రేపు|कल/.test(lower)) {
-    const tom = openSlots.filter((s) => s.date === tomorrowIso);
-    if (tom.length > 0) dateFiltered = tom;
-  } else if (/today|ఈరోజు|आज/.test(lower)) {
-    const tod = openSlots.filter((s) => s.date === todayIso);
-    if (tod.length > 0) dateFiltered = tod;
   }
 
   // Exact slot ID match
@@ -599,17 +624,9 @@ export function matchSlotFromVoice(
   }
 
   // Period match: morning / evening / afternoon
-  if (/morning|ఉదయం|सुबह/.test(lower)) {
-    const m = dateFiltered.find((s) => s.period === "Morning");
-    if (m) return m;
-  }
-  if (/evening|సాయంత్రం|शाम/.test(lower)) {
-    const e = dateFiltered.find((s) => s.period === "Evening");
-    if (e) return e;
-  }
-  if (/afternoon|మధ్యాహ్నం|दोपहर/.test(lower)) {
-    const a = dateFiltered.find((s) => s.period === "Afternoon");
-    if (a) return a;
+  if (parsedPeriod) {
+    const byPeriod = dateFiltered.find((s) => s.period === parsedPeriod);
+    if (byPeriod) return byPeriod;
   }
 
   // If user specifically named a date and there is only 1 slot or said "book", pick first for that date

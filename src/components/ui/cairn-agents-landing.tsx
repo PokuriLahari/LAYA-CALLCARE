@@ -3,6 +3,9 @@
 import * as React from "react"
 import { gsap } from "gsap"
 import { ScrollTrigger } from "gsap/ScrollTrigger"
+import type { LiveHospitalItem } from "../../types/laya"
+import type { SharedLocationState } from "../../utils/locationSearch"
+import { calculateDistanceKm } from "../../utils/elderlyFlow"
 
 if (typeof window !== "undefined") gsap.registerPlugin(ScrollTrigger)
 
@@ -27,6 +30,8 @@ export type CnlLogo = {
   name: string
   city?: string
   area?: string
+  lat?: number
+  lon?: number
   specialities?: string[]
   style?: CnlLogoStyle
   color?: string
@@ -126,6 +131,14 @@ export interface CairnAgentsLandingProps {
   primaryAction?: CnlLink
   onPrimary?: () => void
   onBookingClick?: () => void
+  onAdminClick?: () => void
+  locationState?: SharedLocationState
+  onSelectCityChip?: (city: string) => void
+  onSearchLocation?: (query: string) => Promise<void> | void
+  onUseLocation?: () => void
+  onClearLocation?: () => void
+  onRequestLiveHospital?: (item: LiveHospitalItem) => void
+  onSelectVerifiedHospital?: (hospitalId: string) => void
   /** Interactive slot rendered right beneath the hero CTA inside the hero section. */
   heroSlot?: React.ReactNode
   scenarios?: CnlScenario[]
@@ -135,7 +148,7 @@ export interface CairnAgentsLandingProps {
   logos?: CnlLogo[] | null
   canvas?: CnlCanvas | null
   call?: { kicker?: string; title: string; text?: string; data: CnlCall } | null
-  stats?: { kicker?: string; title?: string; items: CnlStat[] } | null
+  stats?: { kicker?: string; title: string; items: CnlStat[] } | null
   quotes?: { kicker?: string; items: CnlQuote[] } | null
   cta?: { kicker?: string; title: string; text?: string; action?: string; assurances?: string[] } | null
   footer?: { tagline?: string; columns?: { title: string; links: CnlLink[] }[]; note?: string } | null
@@ -675,6 +688,30 @@ const CNL_CSS = `
 .cnl-dir-city{flex:none;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700;background:color-mix(in oklab,var(--cnl-agent) 13%,transparent);color:var(--cnl-agent)}
 .cnl-dir-meta{font-size:13.5px;color:var(--cnl-card-mute);font-weight:500}
 .cnl-dir-specs{font-size:12.5px;color:var(--cnl-faint)}
+.cnl-dir-dist{display:inline-block;align-self:flex-start;border-radius:999px;padding:2px 9px;font-size:11.5px;font-weight:700;background:#e6f4f1;color:#0b5d4e}
+.cnl-dir-book{margin-top:4px;align-self:flex-start;font-size:13px;font-weight:700;color:var(--cnl-agent);text-decoration:underline;text-underline-offset:3px}
+.cnl-loc-bar{margin:0 auto 22px;padding:16px 18px;border-radius:16px;background:var(--cnl-card);border:1.5px solid var(--cnl-card-line);text-align:left;box-shadow:0 6px 20px -14px rgba(0,0,0,.15)}
+.cnl-loc-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+.cnl-loc-title{font-size:16px;font-weight:700;color:var(--cnl-card-ink)}
+.cnl-loc-sub{font-size:13.5px;color:var(--cnl-card-mute);margin-top:2px}
+.cnl-loc-actions{display:flex;flex-wrap:wrap;gap:8px}
+.cnl-loc-btn{min-height:42px;padding:0 16px;border-radius:11px;font-size:14px;font-weight:700;background:#0b5d4e;color:#fff;border:none}
+.cnl-loc-btn:hover{background:#094a3e}
+.cnl-loc-clear{min-height:42px;padding:0 14px;border-radius:11px;font-size:14px;font-weight:700;background:#fff;color:#100d0b;border:1.5px solid #a8a29e}
+.cnl-loc-form{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;padding-top:12px;border-top:1px solid var(--cnl-card-line)}
+.cnl-loc-input{flex:1;min-width:210px;min-height:42px;padding:0 14px;border-radius:11px;border:1.5px solid #c7c3bd;background:#fff;color:#100d0b;font-size:14.5px}
+.cnl-loc-submit{min-height:42px;padding:0 16px;border-radius:11px;border:1.5px solid #100d0b;background:#fff;color:#100d0b;font-size:14px;font-weight:700}
+.cnl-loc-note{margin-top:10px;font-size:13.5px;font-weight:600;color:#0b5d4e}
+.cnl-live-wrap{margin-top:26px;text-align:left}
+.cnl-live-heading{font-size:17px;font-weight:700;color:var(--cnl-ink);margin-bottom:4px}
+.cnl-live-sub{font-size:13.5px;color:var(--cnl-mute);margin-bottom:12px}
+.cnl-live-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px}
+.cnl-live-card{display:flex;flex-direction:column;justify-content:space-between;gap:10px;padding:18px 20px;border-radius:14px;background:#fffbeb;border:2px solid #d97706;color:#100d0b}
+.cnl-live-badge{display:inline-block;align-self:flex-start;border-radius:999px;padding:3px 10px;font-size:11.5px;font-weight:700;background:#fde68a;color:#78350f}
+.cnl-live-name{font-size:16.5px;font-weight:700;color:#100d0b;line-height:1.3}
+.cnl-live-link{font-size:12.5px;font-weight:700;color:#0b5d4e;text-decoration:underline;word-break:break-all}
+.cnl-live-cta{min-height:42px;padding:8px 14px;border-radius:10px;background:#0b5d4e;color:#fff;font-size:13.5px;font-weight:700;border:none;text-align:center}
+.cnl-live-cta:hover{background:#094a3e}
 .cnl-marquee{position:relative;overflow:hidden;-webkit-mask-image:linear-gradient(90deg,transparent,#000 14%,#000 86%,transparent);mask-image:linear-gradient(90deg,transparent,#000 14%,#000 86%,transparent)}
 .cnl-track{display:flex;align-items:center;width:max-content;animation:cnl-marquee 42s linear infinite}
 .cnl-marquee:hover .cnl-track{animation-play-state:paused}
@@ -1726,13 +1763,74 @@ function Wordmark({ logo }: { logo: CnlLogo }) {
   }
 }
 
-function Logos({ logos, label }: { logos: CnlLogo[]; label: string }) {
+function Logos({
+  logos,
+  label,
+  locationState,
+  onSelectCityChip,
+  onSearchLocation,
+  onUseLocation,
+  onClearLocation,
+  onRequestLiveHospital,
+  onSelectVerifiedHospital,
+}: {
+  logos: CnlLogo[]
+  label: string
+  locationState?: SharedLocationState
+  onSelectCityChip?: (city: string) => void
+  onSearchLocation?: (query: string) => Promise<void> | void
+  onUseLocation?: () => void
+  onClearLocation?: () => void
+  onRequestLiveHospital?: (item: LiveHospitalItem) => void
+  onSelectVerifiedHospital?: (hospitalId: string) => void
+}) {
   const cities = React.useMemo(
     () => Array.from(new Set(logos.map((l) => l.city).filter((c): c is string => Boolean(c)))),
     [logos],
   )
-  const [selectedCity, setSelectedCity] = React.useState<string>("All")
-  const visible = selectedCity === "All" ? logos : logos.filter((l) => l.city === selectedCity)
+  const [localSelectedCity, setLocalSelectedCity] = React.useState<string>("All")
+  const [locationInput, setLocationInput] = React.useState<string>(locationState?.query || "")
+
+  React.useEffect(() => {
+    setLocationInput(locationState?.query || "")
+  }, [locationState?.query])
+
+  const selectedCity = locationState?.cityFilter || localSelectedCity
+
+  const handleCityClick = (city: string) => {
+    setLocalSelectedCity(city)
+    onSelectCityChip?.(city)
+  }
+
+  const visible = React.useMemo(() => {
+    let list = logos
+    if (locationState?.matchedHospitalIds && locationState.matchedHospitalIds.length > 0 && selectedCity === "All") {
+      list = list.filter((l) => l.id && locationState.matchedHospitalIds?.includes(l.id))
+    }
+    if (selectedCity !== "All") {
+      list = list.filter((l) => l.city === selectedCity)
+    }
+    const coords = locationState?.userCoords
+    if (!coords) {
+      return list.map((l) => ({ ...l, distanceKm: undefined as number | undefined }))
+    }
+    return list
+      .map((l) => ({
+        ...l,
+        distanceKm:
+          typeof l.lat === "number" && typeof l.lon === "number"
+            ? calculateDistanceKm(coords.lat, coords.lon, l.lat, l.lon)
+            : undefined,
+      }))
+      .sort((a, b) => (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity))
+  }, [logos, selectedCity, locationState?.matchedHospitalIds, locationState?.userCoords])
+
+  const liveHospitals = locationState?.liveHospitals || []
+  const liveWebResults = locationState?.liveWebResults || []
+  const liveStatus = locationState?.liveStatus || "idle"
+  const hasActiveLocation = Boolean(
+    locationState?.query || locationState?.userCoords || selectedCity !== "All",
+  )
 
   return (
     <section className="cnl-logos" data-sec="customers" aria-label="Hospital networks">
@@ -1743,12 +1841,86 @@ function Logos({ logos, label }: { logos: CnlLogo[]; label: string }) {
       ) : null}
       {cities.length > 0 ? (
         <>
+          {(onSearchLocation || onUseLocation) ? (
+            <div className="cnl-loc-bar" data-testid="home-location-controls">
+              <div className="cnl-loc-top">
+                <div>
+                  <p className="cnl-loc-title">Find hospitals near you</p>
+                  <p className="cnl-loc-sub">
+                    Share your location or enter any city across India for verified directory hospitals and live web results.
+                  </p>
+                </div>
+                <div className="cnl-loc-actions">
+                  {hasActiveLocation ? (
+                    <button
+                      type="button"
+                      data-testid="home-clear-location-btn"
+                      className="cnl-loc-clear"
+                      onClick={() => {
+                        setLocalSelectedCity("All")
+                        setLocationInput("")
+                        onClearLocation?.()
+                      }}
+                    >
+                      Clear location
+                    </button>
+                  ) : null}
+                  {onUseLocation ? (
+                    <button
+                      type="button"
+                      data-testid="home-use-location-btn"
+                      className="cnl-loc-btn"
+                      onClick={onUseLocation}
+                    >
+                      Use my location
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+              {onSearchLocation ? (
+                <form
+                  className="cnl-loc-form"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    const q = locationInput.trim()
+                    if (q) void onSearchLocation(q)
+                  }}
+                >
+                  <label htmlFor="home-location-input" className="cnl-sr">
+                    Enter city or area
+                  </label>
+                  <input
+                    id="home-location-input"
+                    data-testid="home-location-input"
+                    type="text"
+                    className="cnl-loc-input"
+                    value={locationInput}
+                    onChange={(e) => setLocationInput(e.target.value)}
+                    placeholder="Enter city or area (e.g. Vijayawada, Bengaluru, Hyderabad)..."
+                  />
+                  <button
+                    type="submit"
+                    data-testid="home-set-location-btn"
+                    className="cnl-loc-submit"
+                  >
+                    Set Location
+                  </button>
+                </form>
+              ) : null}
+              {locationState?.statusNote ? (
+                <p className="cnl-loc-note" data-testid="home-location-status-note">
+                  {locationState.statusNote}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+
           <div className="cnl-dir-filters" role="group" aria-label="Filter hospitals by city" data-testid="home-city-filters">
             <button
               type="button"
               className="cnl-dir-chip"
               aria-pressed={selectedCity === "All"}
-              onClick={() => setSelectedCity("All")}
+              onClick={() => handleCityClick("All")}
             >
               All Cities ({logos.length})
             </button>
@@ -1760,7 +1932,7 @@ function Logos({ logos, label }: { logos: CnlLogo[]; label: string }) {
                   type="button"
                   className="cnl-dir-chip"
                   aria-pressed={selectedCity === city}
-                  onClick={() => setSelectedCity(city)}
+                  onClick={() => handleCityClick(city)}
                 >
                   {city} ({count})
                 </button>
@@ -1770,22 +1942,165 @@ function Logos({ logos, label }: { logos: CnlLogo[]; label: string }) {
           <ul className="cnl-dir-grid" data-testid="home-hospital-list">
             {visible.map((l, k) => (
               <li key={l.id || `${l.name}-${k}`} className="cnl-dir-card">
-                <div className="cnl-dir-card-head">
-                  <Wordmark logo={l} />
-                  {l.city ? <span className="cnl-dir-city">{l.city}</span> : null}
+                <div>
+                  <div className="cnl-dir-card-head">
+                    <Wordmark logo={l} />
+                    {l.city ? <span className="cnl-dir-city">{l.city}</span> : null}
+                  </div>
+                  {l.distanceKm !== undefined ? (
+                    <span className="cnl-dir-dist" style={{ marginTop: 6 }}>
+                      {l.distanceKm.toFixed(1)} km away
+                    </span>
+                  ) : null}
+                  {l.area ? (
+                    <p className="cnl-dir-meta" style={{ marginTop: 6 }}>
+                      {l.area}
+                      {l.city ? `, ${l.city}` : ""}
+                    </p>
+                  ) : null}
+                  {l.specialities && l.specialities.length > 0 ? (
+                    <p className="cnl-dir-specs" style={{ marginTop: 4 }}>{l.specialities.join(" · ")}</p>
+                  ) : null}
                 </div>
-                {l.area ? (
-                  <p className="cnl-dir-meta">
-                    {l.area}
-                    {l.city ? `, ${l.city}` : ""}
-                  </p>
-                ) : null}
-                {l.specialities && l.specialities.length > 0 ? (
-                  <p className="cnl-dir-specs">{l.specialities.join(" · ")}</p>
+                {onSelectVerifiedHospital && l.id ? (
+                  <button
+                    type="button"
+                    className="cnl-dir-book"
+                    onClick={() => onSelectVerifiedHospital(l.id!)}
+                  >
+                    Book Visit →
+                  </button>
                 ) : null}
               </li>
             ))}
           </ul>
+
+          {(liveStatus !== "idle" || liveHospitals.length > 0 || liveWebResults.length > 0) ? (
+            <div className="cnl-live-wrap" data-testid="home-live-hospitals-section">
+              <p className="cnl-live-heading">
+                Live web results{locationState?.query ? ` near ${locationState.query}` : ""}
+              </p>
+              <p className="cnl-live-sub">
+                Live web search results are unverified directory additions. Please confirm by phone before visiting; no slot is guaranteed.
+              </p>
+
+              {liveStatus === "loading" ? (
+                <div className="cnl-live-card">
+                  <span className="cnl-live-badge">Live web result</span>
+                  <p style={{ fontSize: 14.5, fontWeight: 600 }}>
+                    Searching live hospitals near {locationState?.query || "your location"}...
+                  </p>
+                </div>
+              ) : liveHospitals.length > 0 ? (
+                <div className="cnl-live-grid">
+                  {liveHospitals.map((item) => (
+                    <div
+                      key={item.id}
+                      data-testid="home-live-hospital-card"
+                      className="cnl-live-card"
+                    >
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 6, alignItems: "center" }}>
+                          <span className="cnl-live-badge">Live web result</span>
+                          {item.distanceText ? (
+                            <span className="cnl-dir-dist">{item.distanceText}</span>
+                          ) : null}
+                        </div>
+                        <p className="cnl-live-name">{item.name}</p>
+                        <p className="cnl-dir-meta">
+                          {[item.area, item.city].filter(Boolean).join(", ") || locationState?.query}
+                        </p>
+                        {item.specialities && item.specialities.length > 0 ? (
+                          <p className="cnl-dir-specs">{item.specialities.join(" · ")}</p>
+                        ) : null}
+                        {item.phone ? (
+                          <p style={{ fontSize: 13, fontWeight: 600, color: "#78350f" }}>
+                            Phone (unverified): {item.phone}
+                          </p>
+                        ) : null}
+                        {item.sourceUrl ? (
+                          <a
+                            href={item.sourceUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="cnl-live-link"
+                          >
+                            Source: {item.sourceUrl}
+                          </a>
+                        ) : null}
+                      </div>
+                      {onRequestLiveHospital ? (
+                        <button
+                          type="button"
+                          className="cnl-live-cta"
+                          onClick={() => onRequestLiveHospital(item)}
+                        >
+                          Request this appointment
+                        </button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ) : liveWebResults.length > 0 ? (
+                <div className="cnl-live-grid">
+                  {liveWebResults.map((live, idx) => (
+                    <div
+                      key={idx}
+                      data-testid="home-live-hospital-card"
+                      className="cnl-live-card"
+                    >
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        <span className="cnl-live-badge">Live web result</span>
+                        <p style={{ fontSize: 14, fontWeight: 600 }}>{live.text}</p>
+                        {live.sourceUrl ? (
+                          <a
+                            href={live.sourceUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="cnl-live-link"
+                          >
+                            Source: {live.sourceUrl}
+                          </a>
+                        ) : null}
+                      </div>
+                      {onRequestLiveHospital ? (
+                        <button
+                          type="button"
+                          className="cnl-live-cta"
+                          onClick={() =>
+                            onRequestLiveHospital({
+                              id: `LIVE-SUMMARY-${idx + 1}`,
+                              name: live.text.split(".")[0]?.trim() || locationState?.query || "Live Hospital",
+                              city: locationState?.query || "",
+                              sourceUrl: live.sourceUrl,
+                              verified: false,
+                              label: "Live web result",
+                            })
+                          }
+                        >
+                          Request this appointment
+                        </button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ) : (liveStatus === "unconfigured" || liveStatus === "error") ? (
+                <div data-testid="home-live-unavailable-banner" className="cnl-live-card">
+                  <span className="cnl-live-badge">Live web search unavailable</span>
+                  <p style={{ fontSize: 14.5, fontWeight: 600 }}>
+                    Live web search is not available right now. Please choose one of the verified hospitals in our directory above.
+                  </p>
+                </div>
+              ) : liveStatus === "empty" && locationState?.query ? (
+                <div data-testid="home-live-empty-banner" className="cnl-live-card">
+                  <span className="cnl-live-badge">Live web result</span>
+                  <p style={{ fontSize: 14.5, fontWeight: 600 }}>
+                    No live web hospital listings were returned for {locationState.query}. Please choose from the verified directory hospitals above.
+                  </p>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </>
       ) : (
         <div className="cnl-marquee" data-reveal="">
@@ -2885,6 +3200,14 @@ export function CairnAgentsLanding({
   onSubscribe,
   onPrimary,
   onBookingClick,
+  onAdminClick,
+  locationState,
+  onSelectCityChip,
+  onSearchLocation,
+  onUseLocation,
+  onClearLocation,
+  onRequestLiveHospital,
+  onSelectVerifiedHospital,
   className,
   style,
 }: CairnAgentsLandingProps) {
@@ -2902,6 +3225,11 @@ export function CairnAgentsLanding({
         onBookingClick()
         return
       }
+      if (onAdminClick && href === "#admin") {
+        if (e) e.preventDefault()
+        onAdminClick()
+        return
+      }
       if (href.charAt(0) !== "#") return
       const root = rootRef.current
       const el = root && (root.querySelector('[data-sec="' + href.slice(1) + '"]') as HTMLElement | null)
@@ -2909,7 +3237,7 @@ export function CairnAgentsLanding({
       if (e) e.preventDefault()
       el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" })
     },
-    [reduced, onBookingClick],
+    [reduced, onBookingClick, onAdminClick],
   )
 
   useIso(() => {
@@ -3032,7 +3360,19 @@ export function CairnAgentsLanding({
           liveCalls={liveCalls}
           onNav={go}
         />
-        {logos && logos.length ? <Logos logos={logos} label={logosLabel} /> : null}
+        {logos && logos.length ? (
+          <Logos
+            logos={logos}
+            label={logosLabel}
+            locationState={locationState}
+            onSelectCityChip={onSelectCityChip}
+            onSearchLocation={onSearchLocation}
+            onUseLocation={onUseLocation}
+            onClearLocation={onClearLocation}
+            onRequestLiveHospital={onRequestLiveHospital}
+            onSelectVerifiedHospital={onSelectVerifiedHospital}
+          />
+        ) : null}
         {canvas && canvas.steps.length ? <Canvas data={canvas} image={img.canvas} tones={pal.ridges} reduced={reduced} /> : null}
         {call ? <Call kicker={call.kicker} title={call.title} text={call.text} data={call.data} image={img.call} tones={pal.ridges} reduced={reduced} brand={brand} /> : null}
         {stats && stats.items.length ? <Stats kicker={stats.kicker} title={stats.title} items={stats.items} reduced={reduced} /> : null}

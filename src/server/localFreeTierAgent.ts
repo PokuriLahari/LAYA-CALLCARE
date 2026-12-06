@@ -1,14 +1,24 @@
 import type { DoctorRecord, HospitalRecord, SlotRecord, ToolEvent } from "../types/laya.ts";
 import { isUpcomingAppointment } from "../utils/bookingPersistence.ts";
+import {
+  findDuplicateAppointment,
+  getNearestAlternativeSlots,
+} from "../utils/bookingRules.ts";
 import { matchSlotFromVoice } from "../utils/elderlyFlow.ts";
-import { queryOlostepFallback } from "./carecallAgent.ts";
-import type { HealthcareStore } from "./healthcareStore.ts";
+import { parseRequestedDateAndPeriodIst } from "../utils/istTime.ts";
+import { OLOSTEP_LIVE_WEB_LABEL, queryOlostepDiscovery } from "./carecallAgent.ts";
+import {
+  DuplicateBookingError,
+  SlotUnavailableError,
+  type HealthcareStore,
+} from "./healthcareStore.ts";
 
 export interface LocalTurnInput {
   message: string;
   languageCode: string;
   languageName: string;
   history: Array<{ role: "user" | "assistant"; text: string }>;
+  activeLocation?: string;
 }
 
 export interface LocalTurnCallbacks {
@@ -85,12 +95,22 @@ export function detectLocation(text: string): string {
   if (/vijayawada|విజయవాడ|विजयवाड़ा/.test(lower)) return "Vijayawada";
   if (/delhi|ఢిల్లీ|दिल्ली/.test(lower)) return "Delhi";
   const inCityMatch = text.match(
-    /\b(?:in|at|near)\s+([A-Z][a-zA-Z]{2,}(?:\s+[A-Z][a-zA-Z]{2,})?)/,
+    /\b(?:in|at|near)\s+([a-zA-Z]{3,}(?:\s+[a-zA-Z]{3,})?)/i,
   );
   if (inCityMatch) {
-    const candidate = inCityMatch[1].trim();
-    if (!/^(Cardiology|Orthopedics|Ophthalmology|Neurology|Pulmonology|General|English|Telugu|Hindi|Tamil|Kannada|Malayalam)$/i.test(candidate)) {
-      return candidate;
+    const cleaned = inCityMatch[1]
+      .replace(
+        /\b(?:today|tomorrow|morning|afternoon|evening|hospital|hospitals|clinic|clinics|doctor|doctors|specialist|specialists|please)\b/gi,
+        "",
+      )
+      .trim();
+    if (
+      cleaned.length >= 3 &&
+      !/^(Cardiology|Orthopedics|Ophthalmology|Neurology|Pulmonology|Dentistry|Dermatology|General|English|Telugu|Hindi|Tamil|Kannada|Malayalam|India|the|my|me|any|best)$/i.test(
+        cleaned,
+      )
+    ) {
+      return cleaned;
     }
   }
   return "";
@@ -103,6 +123,11 @@ export function detectSpeciality(text: string): string {
   if (/ortho|bone|joint|knee|ఎముక|హड्डी|हड्डी|எலும்பு/.test(lower)) return "Orthopedics";
   if (/neuro|brain|nerve|మెదడు|दिमाग/.test(lower)) return "Neurology";
   if (/pulmo|lung|breath|ఊపిరి|फेफड़े/.test(lower)) return "Pulmonology";
+  if (/dentist|dental|tooth|teeth|దంత|दांत/.test(lower)) return "Dentistry";
+  if (/derma|skin|చర్మ|त्वचा/.test(lower)) return "Dermatology";
+  if (/\bent\b|ear\s*nose\s*throat|చెవి|ముక్కు|गला|कान/.test(lower)) return "ENT";
+  if (/pediatric|paediatric|child|children|పిల్లల|बच्चों/.test(lower)) return "Pediatrics";
+  if (/gynec|gynaec|maternity|obstetric|మహిళా|महिला/.test(lower)) return "Gynecology";
   if (/general|fever|checkup|సాధారణ|सामान्य/.test(lower)) return "General Medicine";
   return "";
 }
@@ -139,6 +164,20 @@ export function findMentionedHospital(store: HealthcareStore, text: string) {
       (h.id === "HOSP-05" && /miot|మియోట్/.test(lower)) ||
       (h.id === "HOSP-06" && /ramesh|రమేష్|रमेश/.test(lower)) ||
       (h.id === "HOSP-07" && /max\s*heart|saket|మాక్స్|मैक्स/.test(lower)),
+  );
+}
+
+export function isGenericHospitalBrowseQuery(
+  msg: string,
+  store: HealthcareStore,
+): boolean {
+  const lower = msg.trim().toLowerCase();
+  if (!lower) return false;
+  if (detectLocation(msg)) return false;
+  if (findMentionedHospital(store, msg)) return false;
+  if (findMentionedDoctor(store, msg)) return false;
+  return /hospital|hospitals|clinic|clinics|ఆసుపత్రి|ఆసుపత్రులు|హాస్పిటల్|హాస్పిటళ్లు|अस्पताल|மருத்துவமனை|ಆಸ್ಪತ್ರೆ|ആശുപത്രി/.test(
+    lower,
   );
 }
 
@@ -323,13 +362,19 @@ export async function runLocalFreeTierCareCallTurn(
   }
 
   const memory = extractConversationMemory(store, msg, input.history);
-  const currentHospital = findMentionedHospital(store, msg) || memory.hospital;
-  const currentDoctor =
-    findMentionedDoctor(store, msg) ||
-    memory.doctor ||
-    (currentHospital
-      ? store.getState().doctors.find((d) => d.hospitalId === currentHospital.id)
-      : undefined);
+  const activeUiLocation = (input.activeLocation || "").trim();
+  const genericAllCities =
+    isGenericHospitalBrowseQuery(msg, store) && !activeUiLocation;
+  const currentHospital = genericAllCities
+    ? undefined
+    : findMentionedHospital(store, msg) || memory.hospital;
+  const currentDoctor = genericAllCities
+    ? undefined
+    : findMentionedDoctor(store, msg) ||
+      memory.doctor ||
+      (currentHospital
+        ? store.getState().doctors.find((d) => d.hospitalId === currentHospital.id)
+        : undefined);
 
   // 3. Booking / Rescheduling a specific SLOT-... or natural time expression when doctor/hospital is known
   const slotMatchesInHistory = [...combinedHistory.matchAll(/\bSLOT-[\w-]+\b/gi)];
@@ -347,16 +392,25 @@ export async function runLocalFreeTierCareCallTurn(
         .slots.find((s) => s.id.toUpperCase() === explicitSlotToken.toUpperCase()) ||
       null;
   } else if (currentDoctor) {
-    const docSlots = store.getAvailableSlots(currentDoctor.id);
+    const allDocSlots = store.getDoctorSlots(currentDoctor.id);
     const hasTimeCue =
       /\b\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b|morning|evening|afternoon|ఉదయం|సాయంత్రం|सुबह|शाम/i.test(
         lower,
       );
     if (hasTimeCue) {
-      matchedSlot = matchSlotFromVoice(msg, docSlots);
+      // Match open slots first; if none match open, check if user requested an already-booked slot
+      matchedSlot = matchSlotFromVoice(msg, allDocSlots);
+      if (!matchedSlot) {
+        const fakeOpenAll = allDocSlots.map((s) => ({ ...s, available: true }));
+        const bookedCandidate = matchSlotFromVoice(msg, fakeOpenAll);
+        if (bookedCandidate) {
+          matchedSlot =
+            allDocSlots.find((s) => s.id === bookedCandidate.id) || null;
+        }
+      }
     } else if (hasConfirmWord) {
       for (let i = input.history.length - 1; i >= 0; i -= 1) {
-        const candidate = matchSlotFromVoice(input.history[i].text, docSlots);
+        const candidate = matchSlotFromVoice(input.history[i].text, allDocSlots);
         if (candidate) {
           matchedSlot = candidate;
           break;
@@ -371,10 +425,66 @@ export async function runLocalFreeTierCareCallTurn(
       store.getState().doctors.find((d) => d.id === slot.doctorId) ||
       currentDoctor;
 
-    if (doc && slot.available) {
+    if (doc) {
       const wantsReschedule =
         /reschedule|మార్చ|बदल/.test(lower) ||
         /reschedule|మార్చ|बदल/.test(combinedHistory.toLowerCase());
+
+      if (!slot.available) {
+        const candidatePatientName = memory.patientName || "Walk-in Patient";
+        const dup = findDuplicateAppointment(activeAppointments, {
+          patientName: candidatePatientName,
+          doctorId: doc.id,
+          date: slot.date,
+          time: slot.time,
+        });
+        const alternatives = getNearestAlternativeSlots(
+          store.getDoctorSlots(doc.id),
+          slot.date,
+          slot.time,
+        );
+        const altText =
+          alternatives.length > 0
+            ? alternatives.map((s) => `${s.date} at ${s.time}`).join(" or ")
+            : "";
+
+        if (dup) {
+          toolEvents.push({
+            name: "book_appointment",
+            args: { doctor_id: doc.id, slot_id: slot.id },
+            result: {
+              error: "You already have this appointment booked.",
+              code: "DUPLICATE_BOOKING",
+              existingAppointment: dup,
+              alternatives,
+            },
+          });
+          return finish(
+            localizedText(langCode, {
+              te: `మీకు ఇప్పటికే ${dup.doctorName} వద్ద ${dup.date} న ${dup.time} కు అపాయింట్‌మెంట్ బుక్ చేయబడింది.${altText ? ` బదులుగా ${altText} సమయాలు ఖాళీగా ఉన్నాయి.` : ""}`,
+              hi: `आपका ${dup.doctorName} के साथ ${dup.date} को ${dup.time} का अपॉइंटमेंट पहले से बुक है।${altText ? ` इसके बजाय ${altText} समय खाली हैं।` : ""}`,
+              en: `You already have this appointment booked with ${dup.doctorName} on ${dup.date} at ${dup.time}.${altText ? ` Available alternative times: ${altText}.` : ""}`,
+            }),
+          );
+        }
+
+        toolEvents.push({
+          name: "get_available_slots",
+          args: { doctor_id: doc.id },
+          result: {
+            doctorId: doc.id,
+            slots: alternatives,
+            unavailableRequestedSlot: slot,
+          },
+        });
+        return finish(
+          localizedText(langCode, {
+            te: `${doc.name} వద్ద ${slot.date} ${slot.time} సమయం ఖాళీగా లేదు.${altText ? ` దగ్గరలోని ఖాళీ సమయాలు: ${altText}. వీటిలో ఏది కావాలి?` : ""}`,
+            hi: `${doc.name} के पास ${slot.date} को ${slot.time} का समय उपलब्ध नहीं है।${altText ? ` पास के खाली समय: ${altText}। इनमें से कौन-सा ठीक रहेगा?` : ""}`,
+            en: `${slot.date} at ${slot.time} with ${doc.name} is unavailable.${altText ? ` Nearest available times are ${altText}. Which one works best for you?` : ""}`,
+          }),
+        );
+      }
 
       if (wantsReschedule && aptMatch && hasConfirmWord) {
         const updated = store.rescheduleAppointment(aptMatch[0], slot.id);
@@ -408,19 +518,54 @@ export async function runLocalFreeTierCareCallTurn(
             input.languageName || "English",
           );
         }
-        const booked = store.bookAppointment(patient.id, doc.id, slot.id);
-        toolEvents.push({
-          name: "book_appointment",
-          args: { patient_id: patient.id, doctor_id: doc.id, slot_id: slot.id },
-          result: { appointment: booked },
-        });
-        return finish(
-          localizedText(langCode, {
-            te: `${booked.patientName} గారి కోసం ${booked.hospitalName} లో ${booked.doctorName} వద్ద ${booked.date} న ${booked.time} అపాయింట్‌మెంట్ ఖరారు చేయబడింది.`,
-            hi: `${booked.patientName} जी के लिए ${booked.hospitalName} में ${booked.doctorName} के साथ ${booked.date} को ${booked.time} का अपॉइंटमेंट पक्का हो गया है।`,
-            en: `Your appointment for ${booked.patientName} with ${booked.doctorName} at ${booked.hospitalName} on ${booked.date} at ${booked.time} is now confirmed.`,
-          }),
-        );
+        try {
+          const booked = store.bookAppointment(patient.id, doc.id, slot.id);
+          toolEvents.push({
+            name: "book_appointment",
+            args: { patient_id: patient.id, doctor_id: doc.id, slot_id: slot.id },
+            result: { appointment: booked },
+          });
+          return finish(
+            localizedText(langCode, {
+              te: `${booked.patientName} గారి కోసం ${booked.hospitalName} లో ${booked.doctorName} వద్ద ${booked.date} న ${booked.time} అపాయింట్‌మెంట్ ఖరారు చేయబడింది.`,
+              hi: `${booked.patientName} जी के लिए ${booked.hospitalName} में ${booked.doctorName} के साथ ${booked.date} को ${booked.time} का अपॉइंटमेंट पक्का हो गया है।`,
+              en: `Your appointment for ${booked.patientName} with ${booked.doctorName} at ${booked.hospitalName} on ${booked.date} at ${booked.time} is now confirmed.`,
+            }),
+          );
+        } catch (err) {
+          if (err instanceof DuplicateBookingError || err instanceof SlotUnavailableError) {
+            const altText = err.alternatives
+              .slice(0, 3)
+              .map((s) => `${s.date} at ${s.time}`)
+              .join(" or ");
+            toolEvents.push({
+              name: "book_appointment",
+              args: { patient_id: patient.id, doctor_id: doc.id, slot_id: slot.id },
+              result: {
+                error: err.message,
+                code: err.code,
+                ...(err instanceof DuplicateBookingError
+                  ? { existingAppointment: err.existingAppointment }
+                  : {}),
+                alternatives: err.alternatives,
+              },
+            });
+            return finish(
+              err instanceof DuplicateBookingError
+                ? localizedText(langCode, {
+                    te: `మీకు ఇప్పటికే ఈ అపాయింట్‌మెంట్ బుక్ చేయబడింది.${altText ? ` వేరే సమయాలు: ${altText}.` : ""}`,
+                    hi: `आपका यह अपॉइंटमेंट पहले से बुक है।${altText ? ` अन्य उपलब्ध समय: ${altText}।` : ""}`,
+                    en: `You already have this appointment booked with ${err.existingAppointment.doctorName} on ${err.existingAppointment.date} at ${err.existingAppointment.time}.${altText ? ` Alternative times: ${altText}.` : ""}`,
+                  })
+                : localizedText(langCode, {
+                    te: `ఆ సమయం ఇప్పుడు అందుబాటులో లేదు.${altText ? ` దగ్గరలోని ఖాళీ సమయాలు: ${altText}.` : ""}`,
+                    hi: `वह समय अब उपलब्ध नहीं है।${altText ? ` पास के खाली समय: ${altText}।` : ""}`,
+                    en: `That slot is unavailable.${altText ? ` Nearest open times: ${altText}.` : ""}`,
+                  }),
+            );
+          }
+          throw err;
+        }
       }
 
       toolEvents.push({
@@ -485,83 +630,155 @@ export async function runLocalFreeTierCareCallTurn(
         .getState()
         .doctors.find((d) => d.hospitalId === currentHospital?.id) ||
       store.getState().doctors[0];
-    const openSlots = store.getAvailableSlots(doc.id).slice(0, 4);
+    const { date: reqDate, period: reqPeriod } = parseRequestedDateAndPeriodIst(msg);
+    const filteredSlots = store.getAvailableSlots(doc.id, reqDate, reqPeriod);
+    const openSlots = (
+      filteredSlots.length > 0 ? filteredSlots : store.getAvailableSlots(doc.id)
+    ).slice(0, 4);
     toolEvents.push({
       name: "get_available_slots",
-      args: { doctor_id: doc.id },
-      result: { doctorId: doc.id, slots: openSlots },
+      args: {
+        doctor_id: doc.id,
+        ...(reqDate ? { date: reqDate } : {}),
+        ...(reqPeriod ? { period: reqPeriod } : {}),
+      },
+      result: {
+        doctorId: doc.id,
+        slots: openSlots,
+        requestedDate: reqDate,
+        requestedPeriod: reqPeriod,
+      },
     });
     const firstTwo = openSlots
       .slice(0, 2)
       .map((s) => `${s.date} at ${s.time}`)
       .join(" or ");
+    const prefixEn =
+      filteredSlots.length === 0 && (reqDate || reqPeriod)
+        ? `No slots are open in that exact window, so here are the nearest open slots for `
+        : "";
     return finish(
       localizedText(langCode, {
         te: `${doc.hospitalName} లో ${doc.name} వద్ద ${firstTwo} సమయాలు ఖాళీగా ఉన్నాయి. వీటిలో ఏ సమయం మీకు సౌకర్యంగా ఉంటుంది?`,
         hi: `${doc.hospitalName} में ${doc.name} के पास ${firstTwo} का समय खाली है। कौन-सा समय आपके लिए ठीक रहेगा?`,
-        en: `${doc.name} at ${doc.hospitalName} has open slots on ${firstTwo}. Which time works best for you?`,
+        en: `${prefixEn}${doc.name} at ${doc.hospitalName} has open slots on ${firstTwo}. Which time works best for you?`,
       }),
     );
   }
 
-  // 6. Search doctors or hospitals by location / speciality (preserving remembered location/speciality if one is newly added)
-  const location = detectLocation(msg) || memory.location;
-  const speciality = detectSpeciality(msg) || memory.speciality;
+  // 6. Search doctors or hospitals by location / speciality (without defaulting generic requests to Hyderabad)
+  const explicitMsgLocation = detectLocation(msg);
+  const location = genericAllCities
+    ? ""
+    : explicitMsgLocation || activeUiLocation || memory.location;
+  const speciality = detectSpeciality(msg) || (genericAllCities ? "" : memory.speciality);
 
-  if (speciality && !detectLocation(msg) && /doctor|డాక్టర్|डॉक्टर|மருத்துவர்|వైద్య/.test(lower)) {
+  if (
+    speciality &&
+    !explicitMsgLocation &&
+    !activeUiLocation &&
+    /doctor|డాక్టర్|डॉक्टर|மருத்துவர்|వైద్య/.test(lower)
+  ) {
     const doctors = store.searchDoctors(speciality);
-    toolEvents.push({
-      name: "search_doctors",
-      args: { speciality },
-      result: { doctors },
-    });
-    const names = doctors
-      .slice(0, 2)
-      .map((d) => `${d.name} (${d.hospitalName})`)
-      .join(" and ");
-    return finish(
-      localizedText(langCode, {
-        te: `${names} అందుబాటులో ఉన్నారు. వీరిలో ఏ డాక్టర్ వద్ద సమయం చూడమంటారు?`,
-        hi: `${names} उपलब्ध हैं। आप किस डॉक्टर का समय देखना चाहेंगे?`,
-        en: `I found ${names}. Which doctor's available slots would you like to check?`,
-      }),
-    );
+    if (doctors.length > 0) {
+      toolEvents.push({
+        name: "search_doctors",
+        args: { speciality },
+        result: { doctors },
+      });
+      const names = doctors
+        .slice(0, 2)
+        .map((d) => `${d.name} (${d.hospitalName})`)
+        .join(" and ");
+      return finish(
+        localizedText(langCode, {
+          te: `${names} అందుబాటులో ఉన్నారు. వీరిలో ఏ డాక్టర్ వద్ద సమయం చూడమంటారు?`,
+          hi: `${names} उपलब्ध हैं। आप किस डॉक्टर का समय देखना चाहेंगे?`,
+          en: `I found ${names}. Which doctor's available slots would you like to check?`,
+        }),
+      );
+    }
   }
 
   if (
     location ||
     speciality ||
-    /hospital|hospitals|clinic|ఆసుపత్రి|ఆసుపత్రులు|హాస్పిటల్|హాస్పిటళ్లు|अस्पताल|மருத்துவமனை|ಆಸ್ಪತ್ರೆ|ആശുപത്രി/.test(
+    /hospital|hospitals|clinic|specialist|specialists|ఆసుపత్రి|ఆసుపత్రులు|హాస్పిటల్|హాస్పిటళ్లు|अस्पताल|மருத்துவமனை|ಆಸ್ಪತ್ರೆ|ആശുപത്രി/.test(
       lower,
     )
   ) {
     const hospitals = store.findHospitals(location, speciality);
-    if (hospitals.length === 0 && location) {
-      const liveWebResult = await queryOlostepFallback(location, speciality);
-      if (liveWebResult) {
+    const shouldQueryLive = Boolean(location || (hospitals.length === 0 && speciality));
+    const discovery = shouldQueryLive
+      ? await queryOlostepDiscovery(location || "India", speciality)
+      : null;
+
+    if (hospitals.length === 0 && (location || speciality)) {
+      if (discovery?.status === "ok" && discovery.liveWebResult) {
         toolEvents.push({
           name: "find_hospitals",
           args: { location, speciality },
           result: {
             hospitals: [],
             webSource: "olostep_live",
-            liveWebResult,
+            liveHospitals: discovery.liveHospitals,
+            liveWebResult: discovery.liveWebResult,
+            olostepDiagnostic: discovery.diagnostic,
           },
         });
-        const srcSuffix = liveWebResult.sourceUrl
-          ? ` Source: ${liveWebResult.sourceUrl}`
+        const srcSuffix = discovery.liveWebResult.sourceUrl
+          ? ` Source: ${discovery.liveWebResult.sourceUrl}`
           : "";
         return finish(
-          `${liveWebResult.label}: ${liveWebResult.text}${srcSuffix}`,
+          `Live web result — Olostep (${OLOSTEP_LIVE_WEB_LABEL}): ${discovery.liveWebResult.text}${srcSuffix}`,
         );
       }
+
+      const specAlt = speciality ? store.findHospitals("", speciality) : [];
+      const nearbyAlternatives =
+        specAlt.length > 0 ? specAlt : store.findHospitals("", "");
+      toolEvents.push({
+        name: "find_hospitals",
+        args: { location, speciality },
+        result: {
+          hospitals: [],
+          webSource: "olostep_unavailable",
+          liveWebStatus: discovery?.status || "error",
+          olostepDiagnostic: discovery?.diagnostic,
+          nearbyAlternatives,
+        },
+      });
+      const altNames = nearbyAlternatives
+        .slice(0, 3)
+        .map((h) => `${h.name} (${h.city})`)
+        .join(", ");
+      return finish(
+        localizedText(langCode, {
+          te: `లైవ్ వెబ్ శోధన ఇప్పుడు అందుబాటులో లేదు. దగ్గరలోని నగరాలలోని మా డైరెక్టరీ ఆసుపత్రులు: ${altNames}. వీటిలో ఏదైనా చూడమంటారా?`,
+          hi: `लाइव वेब खोज अभी उपलब्ध नहीं है। हमारी डायरेक्टरी में नजदीकी शहरों के सत्यापित अस्पताल हैं: ${altNames}। क्या आप इनमें से कोई देखना चाहेंगे?`,
+          en: `Live web search is not available right now. In our verified directory, nearby alternatives are: ${altNames}. Would you like to check one of these?`,
+        }),
+      );
     }
-    const results =
-      hospitals.length > 0 ? hospitals : store.findHospitals("", speciality || "");
+
+    const results = hospitals;
+    const hasLive = discovery?.status === "ok" && Boolean(discovery.liveWebResult);
     toolEvents.push({
       name: "find_hospitals",
       args: { location: location || "", speciality },
-      result: { hospitals: results, webSource: "verified_hospital_directory" },
+      result: {
+        hospitals: results,
+        webSource: hasLive
+          ? "verified_and_olostep_live"
+          : "verified_hospital_directory",
+        ...(discovery?.liveHospitals.length
+          ? { liveHospitals: discovery.liveHospitals }
+          : {}),
+        ...(discovery?.liveWebResult
+          ? { liveWebResult: discovery.liveWebResult }
+          : {}),
+        ...(discovery ? { liveWebStatus: discovery.status, olostepDiagnostic: discovery.diagnostic } : {}),
+      },
     });
 
     let topNames: string;
@@ -585,14 +802,18 @@ export async function runLocalFreeTierCareCallTurn(
         .join(", ");
     }
 
+    const liveNote = hasLive && discovery?.liveWebResult
+      ? ` Live web result — Olostep (please confirm by phone): ${discovery.liveWebResult.text}${discovery.liveWebResult.sourceUrl ? ` Source: ${discovery.liveWebResult.sourceUrl}` : ""}`
+      : "";
+
     return finish(
       localizedText(langCode, {
-        te: `మీ కోసం ఈ ఆసుపత్రులు అందుబాటులో ఉన్నాయి: ${topNames}. వీటిలో ఏ నగరం లేదా ఆసుపత్రిలో అపాయింట్‌మెంట్ కావాలి?`,
-        hi: `आपके लिए ये अस्पताल उपलब्ध हैं: ${topNames}। आप किस शहर या अस्पताल में अपॉइंटमेंट बुक करना चाहेंगे?`,
-        ta: `உங்களுக்காக இந்த மருத்துவமனைகள் உள்ளன: ${topNames}. எந்த நகரம் அல்லது மருத்துவமனையில் நேரம் பதிவு செய்ய வேண்டும்?`,
-        kn: `ನಿಮಗಾಗಿ ಈ ಆಸ್ಪತ್ರೆಗಳು ಲಭ್ಯವಿವೆ: ${topNames}. ಯಾವ ನಗರ ಅಥವಾ ಆಸ್ಪತ್ರೆಯಲ್ಲಿ ಸಮಯ ಕಾಯ್ದಿರಿಸಬೇಕು?`,
-        ml: `നിങ്ങൾക്കായി ഈ ആശുപത്രികൾ ലഭ്യമാണ്: ${topNames}. ഏത് നഗരത്തിലോ ആശുപത്രിയിലോ അപ്പോയിന്റ്മെന്റ് വേണം?`,
-        en: `Here are verified hospitals in our directory: ${topNames}. Which city or hospital would you like to book at?`,
+        te: `మీ కోసం ఈ ఆసుపత్రులు అందుబాటులో ఉన్నాయి: ${topNames}. వీటిలో ఏ నగరం లేదా ఆసుపత్రిలో అపాయింట్‌మెంట్ కావాలి?${liveNote}`,
+        hi: `आपके लिए ये अस्पताल उपलब्ध हैं: ${topNames}। आप किस शहर या अस्पताल में अपॉइंटमेंट बुक करना चाहेंगे?${liveNote}`,
+        ta: `உங்களுக்காக இந்த மருத்துவமனைகள் உள்ளன: ${topNames}. எந்த நகரம் அல்லது மருத்துவமனையில் நேரம் பதிவு செய்ய வேண்டும்?${liveNote}`,
+        kn: `ನಿಮಗಾಗಿ ಈ ಆಸ್ಪತ್ರೆಗಳು ಲಭ್ಯವಿವೆ: ${topNames}. ಯಾವ ನಗರ ಅಥವಾ ಆಸ್ಪತ್ರೆಯಲ್ಲಿ ಸಮಯ ಕಾಯ್ದಿರಿಸಬೇಕು?${liveNote}`,
+        ml: `നിങ്ങൾക്കായി ഈ ആശുപത്രികൾ ലഭ്യമാണ്: ${topNames}. ഏത് നഗരത്തിലോ ആശുപത്രിയിലോ അപ്പോയിന്റ്മെന്റ് വേണം?${liveNote}`,
+        en: `Here are verified hospitals in our directory: ${topNames}. Which city or hospital would you like to book at?${liveNote}`,
       }),
     );
   }

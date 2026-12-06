@@ -1,11 +1,61 @@
 import express from "express";
-import { HealthcareStore, resolveStoreDbPath } from "./healthcareStore.ts";
+import { calculateDistanceKm } from "../utils/elderlyFlow.ts";
 import {
+  DuplicateBookingError,
+  HealthcareStore,
+  SlotUnavailableError,
+  resolveStoreDbPath,
+} from "./healthcareStore.ts";
+import {
+  queryOlostepDiscovery,
+  resolveGroqApiKey,
+  resolveOlostepApiKey,
   runCareCallTurn,
   runCareCallTurnStream,
   synthesizeCareCallSpeech,
   transcribePatientAudio,
 } from "./carecallAgent.ts";
+
+async function reverseGeocodeCoords(
+  lat: number,
+  lon: number,
+): Promise<string> {
+  try {
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`;
+    const res = await fetch(url, {
+      headers: {
+        "User-Agent": "LayaCareCall/1.0 (https://carecall.local)",
+        "Accept-Language": "en",
+      },
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!res.ok) return "";
+    const data = (await res.json()) as {
+      address?: {
+        city?: string;
+        town?: string;
+        village?: string;
+        state_district?: string;
+        county?: string;
+        suburb?: string;
+        state?: string;
+      };
+    };
+    const addr = data.address || {};
+    return (
+      addr.city ||
+      addr.town ||
+      addr.village ||
+      addr.suburb ||
+      addr.state_district ||
+      addr.county ||
+      addr.state ||
+      ""
+    ).trim();
+  } catch {
+    return "";
+  }
+}
 
 export interface CareCallAppContext {
   app: express.Express;
@@ -24,8 +74,8 @@ export function createCareCallApiApp(
       ok: true,
       app: "Laya CareCall",
       freeTierOnly: true,
-      groqConfigured: Boolean(process.env.GROQ_API_KEY?.trim()),
-      olostepConfigured: Boolean(process.env.OLOSTEP_API_KEY?.trim()),
+      groqConfigured: Boolean(resolveGroqApiKey()),
+      olostepConfigured: Boolean(resolveOlostepApiKey()),
       runtime: process.env.VERCEL ? "vercel" : "node",
     });
   });
@@ -62,32 +112,69 @@ export function createCareCallApiApp(
         preferredLanguage = "English",
         doctorId,
         slotId,
+        liveHospitalRequest,
       } = req.body || {};
+
+      const resolveOrCreatePatientId = () => {
+        let resolved = patientId ? String(patientId) : "";
+        const hasExplicitPatient =
+          resolved &&
+          store.getState().patients.some((p) => p.id === resolved);
+        if (!hasExplicitPatient) {
+          if (patientName && patientPhone) {
+            const reg = store.registerPatient(
+              String(patientName),
+              String(patientPhone),
+              String(preferredLanguage),
+            );
+            resolved = reg.patient.id;
+          } else {
+            const ensured = store.ensureBookingPatient(
+              patientName ? String(patientName) : undefined,
+              patientPhone ? String(patientPhone) : undefined,
+              String(preferredLanguage),
+            );
+            resolved = ensured.id;
+          }
+        }
+        return resolved;
+      };
+
+      if (liveHospitalRequest && typeof liveHospitalRequest === "object") {
+        const reqName = String(liveHospitalRequest.name ?? "").trim();
+        if (!reqName) {
+          res.status(400).json({ error: "Hospital name is required." });
+          return;
+        }
+        const resolvedPatientId = resolveOrCreatePatientId();
+        const appointment = store.createLiveHospitalRequest({
+          patientId: resolvedPatientId,
+          hospitalName: reqName,
+          city: liveHospitalRequest.city
+            ? String(liveHospitalRequest.city)
+            : undefined,
+          area: liveHospitalRequest.area
+            ? String(liveHospitalRequest.area)
+            : undefined,
+          speciality: liveHospitalRequest.speciality
+            ? String(liveHospitalRequest.speciality)
+            : undefined,
+          sourceUrl: liveHospitalRequest.sourceUrl
+            ? String(liveHospitalRequest.sourceUrl)
+            : null,
+          phone: liveHospitalRequest.phone
+            ? String(liveHospitalRequest.phone)
+            : undefined,
+        });
+        res.json({ appointment, state: store.getState() });
+        return;
+      }
+
       if (!doctorId || !slotId) {
         res.status(400).json({ error: "doctorId and slotId are required." });
         return;
       }
-      let resolvedPatientId = patientId ? String(patientId) : "";
-      const hasExplicitPatient =
-        resolvedPatientId &&
-        store.getState().patients.some((p) => p.id === resolvedPatientId);
-      if (!hasExplicitPatient) {
-        if (patientName && patientPhone) {
-          const reg = store.registerPatient(
-            String(patientName),
-            String(patientPhone),
-            String(preferredLanguage),
-          );
-          resolvedPatientId = reg.patient.id;
-        } else {
-          const ensured = store.ensureBookingPatient(
-            patientName ? String(patientName) : undefined,
-            patientPhone ? String(patientPhone) : undefined,
-            String(preferredLanguage),
-          );
-          resolvedPatientId = ensured.id;
-        }
-      }
+      const resolvedPatientId = resolveOrCreatePatientId();
       const appointment = store.bookAppointment(
         resolvedPatientId,
         String(doctorId),
@@ -95,6 +182,23 @@ export function createCareCallApiApp(
       );
       res.json({ appointment, state: store.getState() });
     } catch (error) {
+      if (error instanceof DuplicateBookingError) {
+        res.status(409).json({
+          error: error.message,
+          code: error.code,
+          existingAppointment: error.existingAppointment,
+          alternatives: error.alternatives,
+        });
+        return;
+      }
+      if (error instanceof SlotUnavailableError) {
+        res.status(409).json({
+          error: error.message,
+          code: error.code,
+          alternatives: error.alternatives,
+        });
+        return;
+      }
       res.status(400).json({
         error:
           error instanceof Error ? error.message : "Cannot book appointment.",
@@ -102,10 +206,66 @@ export function createCareCallApiApp(
     }
   });
 
-  app.get("/api/hospitals", (req, res) => {
-    const location = String(req.query.location ?? "");
-    const speciality = String(req.query.speciality ?? "");
-    res.json({ hospitals: store.findHospitals(location, speciality) });
+  app.get("/api/hospitals", async (req, res) => {
+    const location = String(req.query.location ?? "").trim();
+    const speciality = String(req.query.speciality ?? "").trim();
+    const latRaw = req.query.lat;
+    const lonRaw = req.query.lon;
+    const latNum = latRaw !== undefined ? Number(latRaw) : NaN;
+    const lonNum = lonRaw !== undefined ? Number(lonRaw) : NaN;
+    const hasCoords =
+      Number.isFinite(latNum) &&
+      Number.isFinite(lonNum) &&
+      Math.abs(latNum) <= 90 &&
+      Math.abs(lonNum) <= 180;
+
+    let resolvedLocation = location;
+    if (!resolvedLocation && hasCoords) {
+      const reverseCity = await reverseGeocodeCoords(latNum, lonNum);
+      resolvedLocation =
+        reverseCity || `near ${latNum.toFixed(4)}, ${lonNum.toFixed(4)}`;
+    }
+
+    let hospitals = store.findHospitals(location, speciality);
+    if (hasCoords) {
+      const baseList =
+        hospitals.length > 0 ? hospitals : store.findHospitals("", speciality);
+      hospitals = baseList
+        .map((h) => {
+          if (typeof h.lat === "number" && typeof h.lon === "number") {
+            return {
+              ...h,
+              distanceKm: calculateDistanceKm(latNum, lonNum, h.lat, h.lon),
+            };
+          }
+          return h;
+        })
+        .sort((a, b) => (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity));
+    }
+
+    if (resolvedLocation) {
+      const discovery = await queryOlostepDiscovery(
+        resolvedLocation,
+        speciality,
+      );
+      res.json({
+        hospitals,
+        liveHospitals: discovery.liveHospitals,
+        liveWebResults: discovery.liveWebResult ? [discovery.liveWebResult] : [],
+        liveWebStatus: discovery.liveWebResult ? "ok" : discovery.status,
+        resolvedLocation,
+        olostepDiagnostic: discovery.diagnostic,
+      });
+      return;
+    }
+
+    res.json({
+      hospitals,
+      liveHospitals: [],
+      liveWebResults: [],
+      liveWebStatus: "idle",
+      resolvedLocation: "",
+    });
   });
 
   app.get("/api/doctors", (req, res) => {
@@ -117,7 +277,15 @@ export function createCareCallApiApp(
   app.get("/api/slots", (req, res) => {
     const doctorId = String(req.query.doctorId ?? "");
     const date = req.query.date ? String(req.query.date) : undefined;
-    res.json({ slots: store.getAvailableSlots(doctorId, date) });
+    const includeUnavailable =
+      String(req.query.includeUnavailable ?? "") === "1" ||
+      String(req.query.includeUnavailable ?? "") === "true";
+    const availableSlots = store.getAvailableSlots(doctorId, date);
+    const allSlots = store.getDoctorSlots(doctorId, date);
+    res.json({
+      slots: includeUnavailable ? allSlots : availableSlots,
+      allSlots,
+    });
   });
 
   app.post("/api/chat", async (req, res) => {
@@ -127,6 +295,7 @@ export function createCareCallApiApp(
         languageCode = req.body?.language || "en",
         languageName = req.body?.languageName || "English",
         history = req.body?.conversationHistory || [],
+        activeLocation = "",
       } = req.body || {};
 
       if (!message || typeof message !== "string" || !message.trim()) {
@@ -139,6 +308,8 @@ export function createCareCallApiApp(
         languageCode: String(languageCode),
         languageName: String(languageName),
         history: Array.isArray(history) ? history : [],
+        activeLocation:
+          typeof activeLocation === "string" ? activeLocation.trim() : "",
       });
 
       res.json({
@@ -173,6 +344,7 @@ export function createCareCallApiApp(
         languageCode = "en",
         languageName = "English",
         history = [],
+        activeLocation = "",
       } = req.body || {};
 
       if (!message || typeof message !== "string" || !message.trim()) {
@@ -198,6 +370,8 @@ export function createCareCallApiApp(
           languageCode: String(languageCode),
           languageName: String(languageName),
           history: Array.isArray(history) ? history : [],
+          activeLocation:
+            typeof activeLocation === "string" ? activeLocation.trim() : "",
         },
         {
           onTools: (toolEvents) => {

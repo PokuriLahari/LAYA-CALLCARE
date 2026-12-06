@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildBookingReadbackSpeech,
+  buildLiveRequestReadbackSpeech,
   classifyApiFailure,
   detectConfirmationIntent,
   filterAndSortHospitals,
@@ -13,6 +14,12 @@ import {
   simplifySpeciality,
   type ElderlyErrorKind,
 } from "./elderlyFlow.ts";
+import { isUpcomingAppointment } from "./bookingPersistence.ts";
+import {
+  normalizeHospitalSearchResponse,
+  resolveKnownLocationCenter,
+} from "./locationSearch.ts";
+import { getIstDateOffset, parseRequestedDateAndPeriodIst } from "./istTime.ts";
 import { HealthcareStore } from "../server/healthcareStore.ts";
 
 test("getElderlyCopy provides localized confirmation questions in Telugu, Hindi, and English", () => {
@@ -97,11 +104,7 @@ test("matchHospitalFromVoice and matchSlotFromVoice resolve spoken hospital and 
   const dr101Slots = store.getAvailableSlots("DR-101");
   const eveningSlot = matchSlotFromVoice("evening 5:15", dr101Slots);
   assert.equal(eveningSlot?.time, "05:15 PM");
-  const tomorrowIso = (() => {
-    const d = new Date();
-    d.setUTCDate(d.getUTCDate() + 1);
-    return d.toISOString().slice(0, 10);
-  })();
+  const tomorrowIso = getIstDateOffset(1);
   assert.equal(eveningSlot?.date, tomorrowIso);
 
   const morningSlotTe = matchSlotFromVoice("రేపు ఉదయం", dr101Slots);
@@ -125,6 +128,9 @@ test("plain-language failure messages have zero codes/jargon and cover Telugu, H
     "voiceUnclear",
     "noInternet",
     "assistantFailed",
+    "rateLimited",
+    "liveSearchUnavailable",
+    "duplicateBooking",
     "slotsLoadFailed",
     "bookingSaveFailed",
     "slotTaken",
@@ -163,9 +169,34 @@ test("isNetworkOrOfflineError and classifyApiFailure distinguish offline, 409 co
     "slotTaken",
   );
   assert.equal(
+    classifyApiFailure(new Error("429 rate limit"), "assistantFailed", true, 429),
+    "rateLimited",
+  );
+  assert.equal(
+    classifyApiFailure(
+      new Error("duplicate"),
+      "bookingSaveFailed",
+      true,
+      409,
+      "DUPLICATE_BOOKING",
+    ),
+    "duplicateBooking",
+  );
+  assert.equal(
     classifyApiFailure(new Error("server down"), "assistantFailed", true, 500),
     "assistantFailed",
   );
+});
+
+test("parseRequestedDateAndPeriodIst resolves today, tomorrow, day after tomorrow, and weekdays strictly in IST", () => {
+  // 2026-12-06T20:00:00Z === 2026-12-07 01:30 AM IST (Monday in IST, even though Sunday in UTC)
+  const istMondayRef = new Date("2026-12-06T20:00:00.000Z");
+  assert.equal(parseRequestedDateAndPeriodIst("today morning", istMondayRef).date, "2026-12-07");
+  assert.equal(parseRequestedDateAndPeriodIst("today morning", istMondayRef).period, "Morning");
+  assert.equal(parseRequestedDateAndPeriodIst("రేపు సాయంత్రం", istMondayRef).date, "2026-12-08");
+  assert.equal(parseRequestedDateAndPeriodIst("రేపు సాయంత్రం", istMondayRef).period, "Evening");
+  assert.equal(parseRequestedDateAndPeriodIst("परसों", istMondayRef).date, "2026-12-09");
+  assert.equal(parseRequestedDateAndPeriodIst("Wednesday", istMondayRef).date, "2026-12-09");
 });
 
 test("filterAndSortHospitals shows all cities by default, filters cleanly by city, and sorts only when location is set", () => {
@@ -188,5 +219,75 @@ test("filterAndSortHospitals shows all cities by default, filters cleanly by cit
   assert.equal(nearBengaluru[0].city, "Bengaluru");
   assert.ok(typeof nearBengaluru[0].distanceKm === "number");
 });
+
+test("buildLiveRequestReadbackSpeech and isUpcomingAppointment handle phone_confirmation_request records cleanly", () => {
+  const speechEn = buildLiveRequestReadbackSpeech(
+    { hospitalName: "Sankara Eye Hospital", city: "Bengaluru" },
+    "en",
+  );
+  assert.ok(speechEn.includes("Sankara Eye Hospital"));
+  assert.ok(speechEn.includes("confirm by phone"));
+
+  assert.equal(
+    isUpcomingAppointment({
+      date: "",
+      time: "To be confirmed by phone",
+      status: "request",
+      bookingType: "phone_confirmation_request",
+    }),
+    true,
+  );
+});
+
+test("resolveKnownLocationCenter and normalizeHospitalSearchResponse keep verified and live results separated cleanly", () => {
+  const vjwCenter = resolveKnownLocationCenter("Vijayawada");
+  assert.equal(vjwCenter?.city, "Vijayawada");
+
+  const normalized = normalizeHospitalSearchResponse(
+    {
+      hospitals: [
+        {
+          id: "HOSP-06",
+          name: "Ramesh Cardiac & Multispeciality Hospital",
+          city: "Vijayawada",
+          area: "MG Road",
+          address: "MG Road, Vijayawada",
+          lat: 16.5062,
+          lon: 80.648,
+          phone: "+91 866 247 2000",
+          specialities: ["Cardiology"],
+          languages: ["Telugu", "English"],
+          appointmentInfo: "OPD desk",
+          website: "https://rameshhospitals.com",
+          source: "directory",
+        },
+      ],
+      liveHospitals: [
+        {
+          id: "LIVE-1",
+          name: "Vasan Eye Care",
+          city: "Vijayawada",
+          area: "Benz Circle",
+          specialities: ["Ophthalmology"],
+          sourceUrl: "https://example.org/vasan",
+          verified: false,
+          label: "Live web result",
+        },
+      ],
+      liveWebStatus: "ok",
+    },
+    "Vijayawada",
+    vjwCenter,
+    null,
+    "Live web search is not available right now.",
+  );
+
+  assert.equal(normalized.cityFilter, "Vijayawada");
+  assert.equal(normalized.liveStatus, "ok");
+  assert.equal(normalized.liveHospitals.length, 1);
+  assert.equal(normalized.liveHospitals[0].phone, undefined);
+});
+
+
 
 
